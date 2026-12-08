@@ -309,7 +309,9 @@ within about 100 Hz of 0 Hz.
 
 The window (Rory chose mockup 4 of 5, 2026-12-08): the receiver card has a
 diversity part. *Open I/Q…* picks recordings (`Input::Iq`), *Add recording…* adds
-one, *Sound card* goes back. Each branch has a row with its SNR and its share of
+one, *Sound card* goes back. *Real time* plays the recordings at the speed of
+the broadcast; off, they decode as fast as the computer can (`Command::SetIqSpeed`
+keeps the position). Each branch has a row with its SNR and its share of
 the combining weight. The card shows the best branch's synchronisation figures and
 the constellation of the combined cells. Unattended:
 `dechamdrm-gui --iq A.wav B.wav --speed 4 --screenshot X.png --after 14`.

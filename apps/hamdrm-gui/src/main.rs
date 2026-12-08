@@ -62,6 +62,8 @@ struct App {
     prefs: Prefs,
     /// Prefs are saved only on interactive runs.
     save_prefs: bool,
+    /// I/Q recordings play in real time, not as fast as they decode.
+    iq_real_time: bool,
     queue: Vec<PathBuf>,
     wf_tex: Option<TextureHandle>,
     wf_pixels: Vec<Color32>,
@@ -291,11 +293,13 @@ impl App {
         }
     }
 
-    /// Receive these I/Q recordings from their start, as fast as they decode.
+    /// Receive these I/Q recordings from their start: in real time, or as fast as
+    /// they decode.
     fn open_iq(&mut self, paths: Vec<PathBuf>) {
         if !paths.is_empty() {
+            let speed = if self.iq_real_time { 1.0 } else { 0.0 };
             self.engine
-                .send(Command::SetInput(Input::Iq { paths, speed: 0.0 }));
+                .send(Command::SetInput(Input::Iq { paths, speed }));
         }
     }
 
@@ -313,7 +317,7 @@ impl App {
             },
         );
         let wav = || rfd::FileDialog::new().add_filter("WAV recordings", &["wav"]);
-        match rxcard::diversity(ui, self.view.diversity.as_ref()) {
+        match rxcard::diversity(ui, self.view.diversity.as_ref(), self.iq_real_time) {
             Some(rxcard::DiversityAction::OpenIq) => {
                 if let Some(paths) = wav().pick_files() {
                     self.open_iq(paths);
@@ -340,6 +344,11 @@ impl App {
                     .send(Command::SetInput(Input::Sound(none_if_empty(
                         &self.prefs.input,
                     ))));
+            }
+            Some(rxcard::DiversityAction::RealTime(on)) => {
+                self.iq_real_time = on;
+                self.engine
+                    .send(Command::SetIqSpeed(if on { 1.0 } else { 0.0 }));
             }
             None => {}
         }
@@ -1667,6 +1676,7 @@ fn main() -> eframe::Result {
                 view: View::default(),
                 prefs,
                 save_prefs: !unattended,
+                iq_real_time: iq && speed == 1.0,
                 queue: Vec::new(),
                 wf_tex: None,
                 wf_pixels: Vec::new(),

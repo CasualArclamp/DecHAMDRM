@@ -375,12 +375,18 @@ pub enum DiversityAction {
     AddRecording,
     /// Go back to the sound card.
     SoundCard,
+    /// Play the recordings in real time (true) or as fast as they decode.
+    RealTime(bool),
 }
 
 /// The diversity part of the card: one row per branch (a sideband of an I/Q
 /// recording) with its SNR, its share of the combining weight as a bar, and the
 /// buttons that open recordings. Without a diversity input only the button shows.
-pub fn diversity(ui: &mut Ui, d: Option<&DiversityView>) -> Option<DiversityAction> {
+pub fn diversity(
+    ui: &mut Ui,
+    d: Option<&DiversityView>,
+    real_time: bool,
+) -> Option<DiversityAction> {
     let mut action = None;
     ui.add_space(4.0);
     if let Some(d) = d {
@@ -449,6 +455,15 @@ pub fn diversity(ui: &mut Ui, d: Option<&DiversityView>) -> Option<DiversityActi
             .clicked()
         {
             action = Some(DiversityAction::OpenIq);
+        }
+        if ui
+            .add(egui::Button::selectable(real_time, "Real time").small())
+            .on_hover_text(
+                "On: the recordings play at the speed of the broadcast, as a live                  signal does. Off: they decode as fast as the computer can. A change                  keeps the position in the recordings.",
+            )
+            .clicked()
+        {
+            action = Some(DiversityAction::RealTime(!real_time));
         }
         if d.is_some() {
             if ui.small_button("Add recording…").clicked() {

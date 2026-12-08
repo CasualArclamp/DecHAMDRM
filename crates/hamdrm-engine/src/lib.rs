@@ -116,6 +116,9 @@ pub enum Command {
     StopTx,
     /// Change the input (restarts the receiver).
     SetInput(Input),
+    /// The play speed of I/Q recordings, × real time (0 = as fast as possible).
+    /// The position in the recordings stays.
+    SetIqSpeed(f64),
     SetPtt(PttConfig),
     SetOutput(Option<String>),
     /// Voice transmission on (start) or off (flush and stop).
@@ -264,6 +267,8 @@ pub struct DiversityView {
     pub fac_rescued: u64,
     /// The recordings of the input.
     pub paths: Vec<PathBuf>,
+    /// Play speed, × real time (0 = as fast as possible).
+    pub speed: f64,
 }
 
 /// Handle to the worker thread.
@@ -684,6 +689,26 @@ impl Worker {
                 self.speaker = None;
             }
             Command::SetInput(i) => self.open_input(i),
+            Command::SetIqSpeed(new) => {
+                if let Source::Iq {
+                    pos,
+                    speed,
+                    started,
+                    ..
+                } = &mut self.source
+                {
+                    *speed = new.max(0.0);
+                    // The clock starts again so that the position now is on time.
+                    let now = Instant::now();
+                    *started = if *speed > 0.0 {
+                        let played =
+                            Duration::from_secs_f64(*pos as f64 / (*speed * f64::from(RATE)));
+                        now.checked_sub(played).unwrap_or(now)
+                    } else {
+                        now
+                    };
+                }
+            }
             Command::SetPtt(p) => {
                 self.opts.ptt = p.clone();
                 self.ptt = Arc::new(Ptt::open(p));
@@ -1261,6 +1286,10 @@ impl Worker {
                 paths: match &self.opts.input {
                     Input::Iq { paths, .. } => paths.clone(),
                     _ => Vec::new(),
+                },
+                speed: match &self.source {
+                    Source::Iq { speed, .. } => *speed,
+                    _ => 0.0,
                 },
             }
         });
