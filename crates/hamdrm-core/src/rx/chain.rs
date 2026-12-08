@@ -58,6 +58,8 @@ pub const CHAN_ROWS: usize = 64;
 pub(super) struct FrameEnd {
     /// Its FAC, `None` when the CRC failed.
     pub fac: Option<Fac>,
+    /// The FAC's equalised cells.
+    pub fac_cells: Vec<EqCell>,
     /// Its MSC cells, when collected from symbol 0 on.
     pub msc: Option<Vec<EqCell>>,
     /// Frames were lost (or the alignment changed) before this one.
@@ -367,6 +369,7 @@ impl SymbolChain {
         let mut bits = Vec::new();
         self.fac_dec.decode(&self.fac_cells, &mut bits);
         let fac = Fac::decode(&bits);
+        let fac_cells = self.fac_cells.clone();
         self.fac_cells.clear();
         let msc = (self.msc_collecting && self.msc_cells.len() == map.msc_cells_per_frame)
             .then(|| std::mem::take(&mut self.msc_cells));
@@ -377,7 +380,12 @@ impl SymbolChain {
             true
         };
         self.msc_collecting = false;
-        Some(FrameEnd { fac, msc, gap })
+        Some(FrameEnd {
+            fac,
+            fac_cells,
+            msc,
+            gap,
+        })
     }
 }
 

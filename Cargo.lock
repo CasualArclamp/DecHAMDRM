@@ -1384,6 +1384,7 @@ version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
+ "decdrm-core",
  "hamdrm-core",
  "hamdrm-data",
  "hamdrm-engine",

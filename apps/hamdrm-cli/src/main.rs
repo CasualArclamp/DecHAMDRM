@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use hamdrm_core::fac::{AudioCoding, EXT_NEURAL_VOICE, Service, ext_has};
 use hamdrm_core::params::{Bandwidth, Interleave, Layout, Mode, MscConfig, Qam, SAMPLE_RATE};
-use hamdrm_core::rx::{Receiver, ReceiverConfig, ReceiverEvent};
+use hamdrm_core::rx::diversity::{DiversityInput, DiversityReceiver};
+use hamdrm_core::rx::{Receiver, ReceiverConfig, ReceiverEvent, Sideband};
 use hamdrm_core::tx::{Transmitter, TxConfig};
 use hamdrm_data::receive::{FileEvent, FileReceiver};
 use hamdrm_data::send::{OutFile, SendConfig, frames};
@@ -53,8 +54,18 @@ struct VoiceArgs {
 
 #[derive(clap::Args)]
 struct RxArgs {
-    /// Recording (WAV, 48 kHz).
-    input: PathBuf,
+    /// Recording (WAV, any sample rate). Several recordings of one transmission
+    /// (started within 3 s of each other) are combined: diversity reception.
+    #[arg(required = true)]
+    input: Vec<PathBuf>,
+    /// The recordings are I/Q (stereo: I left, Q right) of an AM transmission with
+    /// its carrier within 100 Hz of 0 Hz, as a KiwiSDR saves in IQ mode. The two
+    /// sidebands are combined.
+    #[arg(long)]
+    iq: bool,
+    /// With --iq: the sidebands to use: both, upper or lower.
+    #[arg(long, default_value = "both")]
+    sideband: String,
     /// Where to save received files.
     #[arg(long, default_value = "rx")]
     out_dir: PathBuf,
@@ -209,13 +220,12 @@ fn tx(a: TxArgs) -> Result<()> {
     Ok(())
 }
 
-fn rx(a: RxArgs) -> Result<()> {
-    let mut r = hound::WavReader::open(&a.input)
-        .with_context(|| format!("opening {}", a.input.display()))?;
+/// A recording as interleaved samples at 48 kHz, and its channel count.
+fn read_recording(path: &std::path::Path) -> Result<(Vec<f32>, usize)> {
+    let mut r =
+        hound::WavReader::open(path).with_context(|| format!("opening {}", path.display()))?;
     let spec = r.spec();
-    if spec.sample_rate != SAMPLE_RATE {
-        bail!("{} Hz: only 48 kHz recordings for now", spec.sample_rate);
-    }
+    let ch = usize::from(spec.channels).max(1);
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => r.samples::<f32>().collect::<Result<_, _>>()?,
         hound::SampleFormat::Int => {
@@ -225,22 +235,114 @@ fn rx(a: RxArgs) -> Result<()> {
                 .collect::<Result<_, _>>()?
         }
     };
-    let cfg = ReceiverConfig {
-        channels: usize::from(spec.channels),
-        ..Default::default()
+    if spec.sample_rate == SAMPLE_RATE {
+        return Ok((samples, ch));
+    }
+    // To 48 kHz with DecDRM's polyphase resampler, channel by channel.
+    use decdrm_core::Cplx;
+    let frames = samples.len() / ch;
+    let ratio = f64::from(SAMPLE_RATE) / f64::from(spec.sample_rate);
+    let mut chans: Vec<Vec<Cplx>> = Vec::new();
+    for c in 0..ch {
+        let x: Vec<Cplx> = (0..frames)
+            .map(|i| Cplx::new(f64::from(samples[i * ch + c]), 0.0))
+            .collect();
+        let mut res = decdrm_core::dsp::resampler::FracResampler::new();
+        let mut y = Vec::new();
+        res.process(&x, ratio, &mut y);
+        chans.push(y);
+    }
+    let n = chans.iter().map(|c| c.len()).min().unwrap_or(0);
+    let mut out = Vec::with_capacity(n * ch);
+    for i in 0..n {
+        for c in &chans {
+            out.push(c[i].re as f32);
+        }
+    }
+    Ok((out, ch))
+}
+
+/// One receiver, or several branches combined.
+enum RxKind {
+    One(Box<Receiver>),
+    Diversity(Box<DiversityReceiver>),
+}
+
+fn rx(a: RxArgs) -> Result<()> {
+    let mut recordings = Vec::new();
+    for path in &a.input {
+        let (samples, ch) = read_recording(path)?;
+        if a.iq && ch != 2 {
+            bail!("{}: --iq needs a stereo recording", path.display());
+        }
+        recordings.push((samples, ch));
+    }
+    let iq_input = match a.sideband.as_str() {
+        "both" => DiversityInput::Iq,
+        "upper" => DiversityInput::IqSideband(Sideband::Upper),
+        "lower" => DiversityInput::IqSideband(Sideband::Lower),
+        other => bail!("--sideband {other}: use both, upper or lower"),
     };
-    let mut rx = Receiver::new(cfg);
+    let mut rx = if a.iq || recordings.len() > 1 {
+        let inputs: Vec<DiversityInput> = recordings
+            .iter()
+            .map(|&(_, channels)| {
+                if a.iq {
+                    iq_input
+                } else {
+                    DiversityInput::Audio { channels }
+                }
+            })
+            .collect();
+        RxKind::Diversity(Box::new(DiversityReceiver::new(
+            &inputs,
+            &ReceiverConfig::default(),
+        )))
+    } else {
+        RxKind::One(Box::new(Receiver::new(ReceiverConfig {
+            channels: recordings[0].1,
+            ..Default::default()
+        })))
+    };
     let mut files = FileReceiver::new();
     std::fs::create_dir_all(&a.out_dir)?;
-    let block = 4800 * usize::from(spec.channels);
     let mut saved = 0;
+    let (mut packets_ok, mut msc_frames) = (0u64, 0u64);
     let mut service: Option<(Service, u8)> = None;
     let mut vcodec: Option<Box<dyn VoiceCodec>> = None;
     let mut voice_warned = false;
     let mut voice_out: Vec<f32> = Vec::new();
     let (mut vgood, mut vbad) = (0, 0);
-    for chunk in samples.chunks(block) {
-        for ev in rx.push(chunk) {
+    // The recordings in step, 0.1 s of each in turn, then what the combiner holds.
+    let blocks = recordings
+        .iter()
+        .map(|(s, ch)| s.len().div_ceil(4800 * ch))
+        .max()
+        .unwrap_or(0);
+    let mut events = Vec::new();
+    for block in 0..=blocks {
+        events.clear();
+        match &mut rx {
+            RxKind::One(r) => {
+                let (s, ch) = &recordings[0];
+                let from = (block * 4800 * ch).min(s.len());
+                let to = (from + 4800 * ch).min(s.len());
+                events.extend(r.push(&s[from..to]));
+            }
+            RxKind::Diversity(d) => {
+                for (i, (s, ch)) in recordings.iter().enumerate() {
+                    let from = (block * 4800 * ch).min(s.len());
+                    let to = (from + 4800 * ch).min(s.len());
+                    if to > from {
+                        events.extend(d.push(i, &s[from..to]));
+                    }
+                }
+                if block == blocks {
+                    events.extend(d.flush());
+                }
+            }
+        }
+        for ev in events.drain(..) {
             match ev {
                 ReceiverEvent::SignalFound { dc_hz } => eprintln!("signal: DC at {dc_hz:.1} Hz"),
                 ReceiverEvent::ModeDetected(m) => eprintln!("mode {m}"),
@@ -256,6 +358,7 @@ fn rx(a: RxArgs) -> Result<()> {
                 }
                 ReceiverEvent::Restarted => eprintln!("sync lost, restarting"),
                 ReceiverEvent::Msc(f) => {
+                    msc_frames += 1;
                     if a.verbose {
                         eprintln!("MSC {} bytes, FAC ok {}", f.bytes.len(), f.fac_ok);
                     }
@@ -299,7 +402,14 @@ fn rx(a: RxArgs) -> Result<()> {
                         }
                         continue;
                     }
-                    for fe in files.push(Some(&f.bytes)) {
+                    let before = files.crc_errors();
+                    let file_events = files.push(Some(&f.bytes));
+                    if files.crc_errors() == before {
+                        packets_ok += 1;
+                    } else if a.verbose {
+                        eprintln!("  packet {msc_frames}: CRC failed");
+                    }
+                    for fe in file_events {
                         match fe {
                             FileEvent::Progress {
                                 name,
@@ -358,17 +468,57 @@ fn rx(a: RxArgs) -> Result<()> {
             path.display()
         );
     }
-    let st = rx.status();
-    eprintln!(
-        "done: {saved} file(s); FAC {}/{} ok, MSC {} ok, label {:?}, SNR {:?} dB, MER {:?} dB, WMER {:?} dB",
-        st.fac_ok,
-        st.fac_ok + st.fac_bad,
-        st.msc_ok,
-        st.label,
-        st.snr_db.map(|v| (v * 10.0).round() / 10.0),
-        st.mer_db.map(|v| (v * 10.0).round() / 10.0),
-        st.wmer_db.map(|v| (v * 10.0).round() / 10.0)
-    );
+    match &rx {
+        RxKind::One(r) => {
+            let st = r.status();
+            eprintln!(
+                "done: {saved} file(s); FAC {}/{} ok, MSC {} ok, packets {packets_ok}/{msc_frames} ok, label {:?}, SNR {:?} dB, MER {:?} dB, WMER {:?} dB",
+                st.fac_ok,
+                st.fac_ok + st.fac_bad,
+                st.msc_ok,
+                st.label,
+                st.snr_db.map(|v| (v * 10.0).round() / 10.0),
+                st.mer_db.map(|v| (v * 10.0).round() / 10.0),
+                st.wmer_db.map(|v| (v * 10.0).round() / 10.0)
+            );
+        }
+        RxKind::Diversity(d) => {
+            let st = d.stats();
+            eprintln!(
+                "done: {saved} file(s); combined FAC {}/{} ok ({} only by combining), packets {packets_ok}/{msc_frames} ok",
+                st.fac_ok,
+                st.fac_ok + st.fac_bad,
+                st.fac_rescued,
+            );
+            for (b, r) in d.branches().iter().enumerate() {
+                let side = match r.config().iq {
+                    Some(Sideband::Upper) => "upper sideband",
+                    Some(Sideband::Lower) => "lower sideband",
+                    None => "audio",
+                };
+                eprintln!(
+                    "  branch {b} ({}, {side}): FAC {}/{} ok, {} frames used",
+                    a.input[d.branch_inputs()[b]].display(),
+                    r.status().fac_ok,
+                    r.status().fac_ok + r.status().fac_bad,
+                    st.branch_frames[b],
+                );
+            }
+            let by: Vec<String> = st
+                .frames_by_branches
+                .iter()
+                .enumerate()
+                .map(|(k, n)| format!("{n} from {k}"))
+                .collect();
+            eprintln!("  frames by number of branches: {}", by.join(", "));
+            for (i, o) in st.offsets_s.iter().enumerate().skip(1) {
+                match o {
+                    Some(o) => eprintln!("  input {i} is {:+.3} s from input 0", o),
+                    None => eprintln!("  input {i} was not paired with input 0"),
+                }
+            }
+        }
+    }
     Ok(())
 }
 

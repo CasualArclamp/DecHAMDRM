@@ -249,6 +249,64 @@ scrambled host, login, password and directory; the picture has the same name in
   picture byte-identical; fetch off: server not contacted). Not checked against a real
   hybrid server, and sending hybrid is not implemented.
 
+## Diversity reception for AM broadcasts (2026-12-08)
+
+Rory gave two I/Q recordings (16 kHz) of one short-wave AM broadcast. The audio of
+the transmitter was a HamDRM signal: mode B, 2.5 kHz, 4-QAM, long interleaver, file
+`RNEI-RRR33.html` with EasyDRF RS4. Two receivers at different sites made the
+recordings at the same time. The command line refused the files (not 48 kHz).
+
+An AM signal has the HamDRM signal two times: the upper sideband, and its mirror
+image in the lower sideband. On short wave the two sidebands fade selectively, and
+not together. An envelope detector adds them with the wrong phase and loses most
+of the signal.
+
+What the receiver does now (`rx/diversity.rs`, after DecDRM's `rx/diversity.rs`):
+
+- `rx/input.rs` takes one sideband of an I/Q stream (511-tap complex band-pass
+  filter; the lower sideband is mirrored first). `ReceiverConfig::iq` selects it.
+- Each sideband is a branch: a full `Receiver` that gives out the equalised cells of
+  each frame (`ReceiverConfig::frame_cells`, `ReceiverEvent::Cells`) with a time
+  stamp from the sample position.
+- The combiner gives frames a number on a 400 ms grid and adds the cells of all
+  branches by maximum-ratio combining. It decodes the FAC and the MSC one time,
+  from the sum.
+- The weight of a cell is |H|²/σ². The combiner measures σ² of each branch in each
+  frame: first against the branch's own decisions, then against the decisions of
+  the sum. A branch without synchronisation gets almost no weight.
+- A second recording is a second input. The combiner finds its time offset from the
+  content (quadrant decisions of the MSC cells), so the recordings can start up to
+  about 3 s apart.
+- A frame that no branch gave goes into the long deinterleaver as erasures. The
+  single receiver starts the deinterleaver again in that case.
+
+Results, packets with a good CRC (of the frames decoded):
+
+| Input | DRM1 | DRM2 |
+|---|---|---|
+| Envelope detector, old receiver | 165 of 211 | 61 of 208, no file |
+| Upper sideband only | 203 of 213 | 180 of 215 |
+| Lower sideband only | 202 of 214 | 180 of 215, no file |
+| Two sidebands combined | 210 of 214 | 211 of 219 |
+
+With the sidebands combined, the only bad packets are the first three (the
+deinterleaver fills) and those after the end of the signal.
+
+With white noise added to the recordings (dB above the noise of the recording):
+
+| Added noise | One sideband | Two sidebands | Two recordings (4 branches) |
+|---|---|---|---|
+| +6 dB | 59 to 77 of 215, no file | 194 and 209, file | 211 of 219, file |
+| +9 dB | 0 to 7, no file | 83 and 173, no file | 208 of 216, file |
+| +12 dB | 0 | 4 and 16 | 71 of 213 |
+
+Command line: `dechamdrm rx --iq A.wav [B.wav …]`, `--sideband upper|lower|both`.
+`rx` takes WAV files of any sample rate now. Tests: `tests/diversity.rs`.
+
+Limits: each branch synchronises alone, so at very low SNR the branches lose
+synchronisation before the combined cells stop decoding. The AM carrier must be
+within about 100 Hz of 0 Hz. The window (engine) has no I/Q input yet.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.
@@ -256,3 +314,5 @@ scrambled host, login, password and directory; the picture has the same name in
 - A BSR request that is repeated on air is reported once per copy.
 - Receiver status after the signal ends keeps the last figures (MER from noise-only
   symbols); show "signal lost" instead.
+- Diversity: I/Q input and combining in the window; one common synchronisation for
+  all branches; automatic search for the AM carrier.
