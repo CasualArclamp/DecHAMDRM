@@ -701,6 +701,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "decsat-core"
+version = "1.9.0"
+source = "git+https://github.com/CasualArclamp/DecSAT?tag=v1.9.0#86c97e06a8d87f0661c6f357599f7b3488cbb3da"
+dependencies = [
+ "num-complex",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "decsat-fec"
+version = "1.9.0"
+source = "git+https://github.com/CasualArclamp/DecSAT?tag=v1.9.0#86c97e06a8d87f0661c6f357599f7b3488cbb3da"
+dependencies = [
+ "decsat-core",
+ "num-complex",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1447,6 +1467,17 @@ dependencies = [
  "hound",
  "rayon",
  "tracing",
+]
+
+[[package]]
+name = "hamdrm-super"
+version = "0.2.0"
+dependencies = [
+ "decdrm-core",
+ "decsat-core",
+ "decsat-fec",
+ "hamdrm-core",
+ "num-complex",
 ]
 
 [[package]]

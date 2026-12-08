@@ -362,6 +362,59 @@ DRM1, DRM2 and the copies with added white noise do not change (at most one pack
 The shape comes from decisions, so it is too flat where a carrier has many errors.
 A shape from the cells of decoded blocks is a possible next step.
 
+## SuperHAMDRM (started 2026-12-08)
+
+New modes with a stronger chain, built from the ground up on the HamDRM OFDM signal.
+This replaces the plan in *Better-FEC modes* above.
+
+### Decisions (Rory, 2026-12-08)
+
+- **Home:** new modes in DecHAMDRM (crate `hamdrm-super`), same window and engine.
+- **Goal:** the lowest SNR threshold, and HF fading.
+- **FEC:** LDPC with an outer BCH code, bit-interleaved coded modulation (BICM).
+- **Signal:** the same pilots and FAC as HamDRM, but with a guard interval that the
+  operator can set, as in DVB-T.
+- **Link:** one-way, with repeats on request.
+- **File layer:** a fountain code in place of RS + BSR.
+- **Ladder:** BPSK and QPSK at low rates, 16-QAM and 64-QAM, a narrow option (500 Hz to
+  1 kHz) and a wide option (2.8 to 3 kHz).
+- **Receiver:** little CPU time when there are few errors and more iterations when a
+  block needs them; iterative channel estimation; a long interleaver of 4 to 8 s.
+
+### Plan
+
+1. [x] Codec for one block (`hamdrm-super`): Gray mapping, soft demapper, LDPC + BCH,
+   thresholds measured against the K = 7 code on the cell channel.
+2. [ ] Pick the ladder (about 8 steps) from the measured thresholds.
+3. [ ] Framing: code blocks over several OFDM frames, a cell interleaver of 4 to 8 s
+   over the blocks, block numbers and the mode word in the FAC extension bits.
+4. [ ] Guard interval options (1/4, 1/8, 1/16, 1/32 of the useful symbol) with
+   detection in the receiver. Only the HamDRM guard interval lets EasyPal and EasyDRF
+   read the FAC.
+5. [ ] Transmitter and receiver in `hamdrm-core`; loopback on the Watterson simulator.
+6. [ ] Iterative channel estimation: decoded blocks become pilots, the block decodes
+   again. Only for blocks that fail the first pass.
+7. [ ] Fountain code over the file segments; a repeat request asks for a number of
+   new segments, not for named ones.
+8. [ ] Narrow and wide layouts.
+9. [ ] The diversity receiver takes the new modes.
+10. [ ] Window (mockups first), command line, interop check that EasyDRF ignores the
+    new modes.
+
+### The codec (step 1)
+
+The codes are the DVB-S2 and DVB-S2X short codes (16 200 bits, 17 rates from 1/4 to
+8/9, each with a BCH code that corrects 12 bit errors). The tables, the encoder and
+the layered min-sum decoder come from our DVB-S2 receiver DecSAT (`decsat-fec`, a git
+dependency on tag v1.9.0). The decoder stops when all checks are good: a clean block
+uses 0 iterations, and only a bad block uses the limit.
+
+One block is 16 200 BPSK cells, 8 100 QPSK cells, 4 050 16-QAM cells or 2 700 64-QAM
+cells. Mode B at 2.5 kHz has 872 MSC cells in a frame of 400 ms, so a QPSK block is
+9.3 frames (3.7 s). This is in line with the long interleaver.
+
+Measure: `cargo run --release -p hamdrm-super --example sweep -- awgn|fading [blocks]`.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.
