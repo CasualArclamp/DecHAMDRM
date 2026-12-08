@@ -117,6 +117,11 @@ pub struct ReceiverConfig {
     /// A diversity branch ([`diversity`]): every frame's equalised cells go out as
     /// [`ReceiverEvent::Cells`] and the MSC is not decoded here.
     pub frame_cells: bool,
+    /// Hold the lock on the pilots alone: a frame whose FAC fails still counts as a
+    /// good frame for the lock (the frame synchronisation found its time pilots). For
+    /// the SuperHAMDRM modes, which work below the FAC threshold; their receiver
+    /// restarts this one when no group header is found ([`superrx`]).
+    pub pilot_lock: bool,
 }
 
 impl Default for ReceiverConfig {
@@ -130,6 +135,7 @@ impl Default for ReceiverConfig {
             metric: MSC_METRIC,
             iq: None,
             frame_cells: false,
+            pilot_lock: false,
         }
     }
 }
@@ -642,7 +648,10 @@ impl Receiver {
             return;
         };
         let out = chain.process(&win);
-        if out.alignment_lost && self.state == RxState::Locked && self.bad_facs >= 1 {
+        if out.alignment_lost
+            && self.state == RxState::Locked
+            && (self.bad_facs >= 1 || self.cfg.pilot_lock)
+        {
             self.resync();
             self.events.push(ReceiverEvent::Resynchronising);
             return;
@@ -759,7 +768,11 @@ impl Receiver {
             None => {
                 self.status.fac_bad += 1;
                 self.events.push(ReceiverEvent::FacError);
-                self.on_bad_fac();
+                if self.cfg.pilot_lock {
+                    self.on_good_fac();
+                } else {
+                    self.on_bad_fac();
+                }
             }
         }
         if self.acq.is_some() || self.chain.is_none() {
@@ -769,6 +782,18 @@ impl Receiver {
         let current = self.msc.as_ref().map(|m| m.config());
         let adopt = match (current, fac_cfg) {
             (_, None) => None,
+            // With the pilot lock the receiver works where most FACs fail, and one
+            // noise block in 256 passes the 8-bit CRC: a first FAC that names another
+            // bandwidth than the one in use needs a second one too.
+            (None, Some(c))
+                if self.cfg.pilot_lock
+                    && self.pending_cfg != Some(c)
+                    && self.chain.as_ref().map(SymbolChain::bandwidth)
+                        != Some(c.layout.bandwidth) =>
+            {
+                self.pending_cfg = Some(c);
+                return;
+            }
             (None, Some(c)) => Some(c),
             (Some(cur), Some(c)) if cur == c => None,
             (Some(_), Some(c)) if self.pending_cfg == Some(c) => Some(c),

@@ -48,6 +48,17 @@ fn run(mode: usize, groups: usize, snr_db: Option<f64>, seed: u64) -> (usize, us
     let mut next = 0;
     for chunk in audio.chunks(4800) {
         for ev in rx.push(chunk) {
+            if std::env::var_os("HAMDRM_TRACE").is_some() {
+                use hamdrm_core::rx::ReceiverEvent as E;
+                match &ev {
+                    SuperEvent::Rx(E::Fac { .. }) => eprint!("F"),
+                    SuperEvent::Rx(E::FacError) => eprint!("x"),
+                    SuperEvent::Rx(E::Restarted) => eprint!(" RESTART "),
+                    SuperEvent::Rx(E::Resynchronising) => eprint!(" RESYNC "),
+                    SuperEvent::Rx(E::SignalFound { dc_hz }) => eprint!(" found {dc_hz:.0} "),
+                    _ => {}
+                }
+            }
             if let SuperEvent::Group(g) = ev {
                 reported += 1;
                 if std::env::var_os("HAMDRM_TRACE").is_some() {
@@ -82,6 +93,28 @@ fn qpsk_half_rate_in_noise() {
     // Mode 3 (QPSK 1/2) at 8 dB in 2.5 kHz.
     let (sent, good, _) = run(3, 4, Some(8.0), 2);
     assert_eq!(good, sent);
+}
+
+/// One run for a look at the events: `SUPER_MODE=0 SUPER_SNR=-1 HAMDRM_TRACE=1`.
+#[test]
+#[ignore]
+fn trace_one() {
+    let get = |k: &str, d: f64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (sent, good, reported) = run(
+        get("SUPER_MODE", 0.0) as usize,
+        6,
+        Some(get("SUPER_SNR", 0.0)),
+        7,
+    );
+    eprintln!(
+        "
+{good} of {sent} blocks, {reported} groups"
+    );
 }
 
 /// Thresholds of all modes through the whole chain (slow).

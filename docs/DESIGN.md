@@ -389,8 +389,10 @@ This replaces the plan in *Better-FEC modes* above.
 3. [x] Framing (`hamdrm_super::frame`): groups of whole OFDM frames with a strongly
    coded header and a cell interleaver over the group; the mode number is also in
    the FAC extension byte (`0xC0` + mode). `SuperTransmitter`, `SuperReceiver`.
-3a. [ ] **Synchronisation below the FAC threshold.** The receiver needs good FACs to
-   lock, so the whole chain stops at 1 to 2 dB. The codes work 3 to 6 dB lower.
+3a. [~] Synchronisation below the FAC threshold: the pilot lock
+   (`ReceiverConfig::pilot_lock`) is done and takes the chain to -2.5 dB. Open below
+   -3 dB: the robustness mode detection picks a wrong mode, the time-pilot monitor
+   gives false alarms, and the frequency search finds nothing at -5 dB.
 4. [ ] Guard interval options (1/4, 1/8, 1/16, 1/32 of the useful symbol) with
    detection in the receiver. Only the HamDRM guard interval lets EasyPal and EasyDRF
    read the FAC.
@@ -501,7 +503,9 @@ the HamDRM thresholds in *Milestones*; all blocks of 6 groups good, 0.5 dB steps
 
 | Mode | Code | Threshold | HamDRM code of like rate | Threshold |
 |---|---|---|---|---|
-| 0 to 2 | BPSK 1/4 to QPSK 1/3 | 1.0 to 1.5 dB (receiver limit) | | |
+| 0 | BPSK 1/4 | -2.5 dB (receiver limit) | | |
+| 1 | QPSK 1/4 | -1.5 dB | | |
+| 2 | QPSK 1/3 | 0.5 dB | | |
 | 3 | QPSK 1/2 | 2.0 dB | 4-QAM 1/2 (ours) | 5.0 dB |
 | 4 | QPSK 3/5 | 4.5 dB | 4-QAM 3/5 | 6.0 dB |
 | 6 | 16-QAM 1/2 | 7.0 dB | | |
@@ -511,9 +515,17 @@ the HamDRM thresholds in *Milestones*; all blocks of 6 groups good, 0.5 dB steps
 | 10 | 64-QAM 3/4 | 17.0 dB | | |
 | 11 | 64-QAM 5/6 | 18.5 dB | | |
 
-Modes 3 to 11 are within 0.5 dB of the cell thresholds plus 1.7 dB (the pilot and
-guard overhead). Modes 0 to 2 stop at the receiver: it does not lock below about
-1 dB, because acquisition and tracking need good FACs. This is step 3a.
+Modes 1 to 11 are within 0.5 dB of the cell thresholds plus 1.7 dB (the pilot and
+guard overhead). Mode 0 could work at -4.5 dB; the receiver stops it at -2.5 dB.
+
+**The pilot lock.** The HamDRM receiver goes from acquisition to tracking on a good
+FAC and starts again after bad ones. The FAC (4-QAM, K = 7 code, 8-bit CRC) fails
+below about 3 dB, so the first whole-chain sweep stopped at 1 to 2 dB for modes 0 to
+2. With `pilot_lock`, a frame whose FAC fails still counts for the lock: the frame
+synchronisation found its time pilots. `SuperReceiver` restarts the receiver when
+45 frames pass with no good FAC and no group header. A first FAC that names another
+bandwidth needs a second one, because one noise block in 256 passes the CRC. At
+-1 dB the receiver now decodes all blocks with no good FAC at all.
 
 ## Open items
 

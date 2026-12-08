@@ -13,6 +13,9 @@ use hamdrm_super::{Cell, GroupDecoder, GroupResult};
 
 /// Seconds in a transmission frame.
 const FRAME_S: Real = 0.4;
+/// Frames without a good FAC and without a group header before the receiver starts
+/// its search again: more than two of the longest groups.
+const LOST_AFTER_FRAMES: usize = 45;
 
 /// What the receiver reports.
 #[derive(Debug, Clone)]
@@ -29,18 +32,22 @@ pub struct SuperReceiver {
     groups: Option<GroupDecoder>,
     /// Time stamp of the last frame.
     last_time: Option<Real>,
+    /// Frames since the last good FAC or group header.
+    quiet_frames: usize,
 }
 
 impl SuperReceiver {
     pub fn new(base: &ReceiverConfig) -> Self {
         let cfg = ReceiverConfig {
             frame_cells: true,
+            pilot_lock: true,
             ..base.clone()
         };
         Self {
             rx: Receiver::new(cfg),
             groups: None,
             last_time: None,
+            quiet_frames: 0,
         }
     }
 
@@ -60,7 +67,25 @@ impl SuperReceiver {
         for ev in self.rx.push(samples) {
             match ev {
                 ReceiverEvent::Cells(f) => {
-                    out.extend(self.on_frame(f).into_iter().map(SuperEvent::Group))
+                    self.quiet_frames += 1;
+                    if f.fac.is_some() {
+                        self.quiet_frames = 0;
+                    }
+                    for g in self.on_frame(f) {
+                        self.quiet_frames = 0;
+                        out.push(SuperEvent::Group(g));
+                    }
+                    if self.quiet_frames > LOST_AFTER_FRAMES {
+                        // The lock holds on the pilots alone, and nothing says that
+                        // there is a signal: search again.
+                        self.quiet_frames = 0;
+                        self.rx.restart();
+                        if let Some(g) = self.groups.as_mut() {
+                            g.reset();
+                        }
+                        self.last_time = None;
+                        out.push(SuperEvent::Rx(ReceiverEvent::Restarted));
+                    }
                 }
                 ReceiverEvent::Restarted => {
                     if let Some(g) = self.groups.as_mut() {
