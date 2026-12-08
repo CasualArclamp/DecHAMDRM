@@ -27,6 +27,7 @@ pub mod freqacq;
 pub mod input;
 mod mscdec;
 pub mod ofdm;
+pub mod superrx;
 pub mod timesync;
 
 pub use chain::{CHAN_ROWS, ChainVisuals};

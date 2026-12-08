@@ -385,9 +385,12 @@ This replaces the plan in *Better-FEC modes* above.
 
 1. [x] Codec for one block (`hamdrm-super`): Gray mapping, soft demapper, LDPC + BCH,
    thresholds measured against the K = 7 code on the cell channel.
-2. [ ] Pick the ladder (about 8 steps) from the measured thresholds.
-3. [ ] Framing: code blocks over several OFDM frames, a cell interleaver of 4 to 8 s
-   over the blocks, block numbers and the mode word in the FAC extension bits.
+2. [x] The ladder: 12 modes (`hamdrm_super::LADDER`).
+3. [x] Framing (`hamdrm_super::frame`): groups of whole OFDM frames with a strongly
+   coded header and a cell interleaver over the group; the mode number is also in
+   the FAC extension byte (`0xC0` + mode). `SuperTransmitter`, `SuperReceiver`.
+3a. [ ] **Synchronisation below the FAC threshold.** The receiver needs good FACs to
+   lock, so the whole chain stops at 1 to 2 dB. The codes work 3 to 6 dB lower.
 4. [ ] Guard interval options (1/4, 1/8, 1/16, 1/32 of the useful symbol) with
    detection in the receiver. Only the HamDRM guard interval lets EasyPal and EasyDRF
    read the FAC.
@@ -444,6 +447,73 @@ handling count. Low rates on 16-QAM and 64-QAM are worse than QPSK at the same
 bits/cell, so the ladder uses QPSK up to about 1.3 bits/cell. The receiver's
 synchronisation, pilots and FAC must also work at the new low SNR; that is not in
 these figures.
+
+Rayleigh fading on each cell, known to the receiver (the limit of a long interleaver;
+60 blocks for each point):
+
+| HamDRM code | Bits/cell | Threshold | SuperHAMDRM code | Bits/cell | Threshold | Gain |
+|---|---|---|---|---|---|---|
+| 4-QAM 3/5 | 1.18 | 9.25 dB | QPSK 3/5 | 1.18 | 6.0 dB | 3.25 dB |
+| 16-QAM prot 0 | 1.98 | 11.75 dB | 16-QAM 8/15 | 2.09 | 10.0 dB | 1.75 dB |
+| 16-QAM prot 1 | 2.47 | 14.75 dB | 16-QAM 2/3 | 2.63 | 12.25 dB | 2.5 dB |
+| 64-QAM prot 0 | 2.97 | 15.5 dB | 64-QAM 8/15 | 3.14 | 14.0 dB | 1.5 dB |
+| 64-QAM prot 1 | 3.55 | 18.25 dB | 64-QAM 3/5 | 3.54 | 15.5 dB | 2.75 dB |
+
+BPSK 1/4 decodes at -5.25 dB and QPSK 1/4 at -2.25 dB in this fading.
+
+### The ladder and the groups (steps 2 and 3)
+
+| Mode | Code | Bits/cell | Bytes in a group | Group (mode B, 2.5 kHz) |
+|---|---|---|---|---|
+| 0 | BPSK 1/4 | 0.19 | 384 | 19 frames, 7.6 s |
+| 1 | QPSK 1/4 | 0.38 | 384 | 10 frames, 4 s |
+| 2 | QPSK 1/3 | 0.65 | 654 | 10 frames |
+| 3 | QPSK 1/2 | 0.87 | 879 | 10 frames |
+| 4 | QPSK 3/5 | 1.18 | 1194 | 10 frames |
+| 5 | QPSK 2/3 | 1.31 | 1329 | 10 frames |
+| 6 | 16-QAM 1/2 | 1.74 | 1758 | 10 frames |
+| 7 | 16-QAM 3/5 | 2.36 | 2388 | 10 frames |
+| 8 | 16-QAM 3/4 | 2.89 | 2928 | 10 frames |
+| 9 | 64-QAM 3/5 | 3.54 | 3582 | 10 frames |
+| 10 | 64-QAM 3/4 | 4.34 | 4392 | 10 frames |
+| 11 | 64-QAM 5/6 | 4.87 | 4932 | 10 frames |
+
+A **group** is a whole number of OFDM frames. It holds 8 100 data cells (16 200 for
+BPSK): one BPSK or QPSK block, two 16-QAM blocks or three 64-QAM blocks. All other
+cells of the group are header cells (620 of 8 720 in mode B at 2.5 kHz, 7 %).
+
+- The data cells go through an interleaver over the whole group (cell i to slot
+  a·i mod D, a near D/φ). A lost frame is erasures in all blocks of the group.
+- The header cells are spread evenly through the group. They carry a 7-bit word (the
+  mode number, two spare bits) in a Reed-Muller code of length 64, repeated and
+  scrambled. The receiver adds the repeats and uses a fast Hadamard transform.
+- The receiver tries each OFDM frame as the last one of a group. The header gives
+  the group start, the mode and the noise level. It then expects the next header one
+  group later and gives the lock up after three bad headers.
+- A group that the receiver joins late decodes with its first frames as erasures.
+  A sender puts one lead-in group first for the fast modes.
+- Frame-aligned groups cost about 6 % of the cells against free-running blocks.
+  In return the header is strong (it decodes at -5 dB with BPSK 1/4), lost frames are
+  simple, and the diversity combiner stays frame-based.
+
+The whole chain (`tests/superloop.rs`, audio with white noise, SNR in 2.5 kHz as for
+the HamDRM thresholds in *Milestones*; all blocks of 6 groups good, 0.5 dB steps):
+
+| Mode | Code | Threshold | HamDRM code of like rate | Threshold |
+|---|---|---|---|---|
+| 0 to 2 | BPSK 1/4 to QPSK 1/3 | 1.0 to 1.5 dB (receiver limit) | | |
+| 3 | QPSK 1/2 | 2.0 dB | 4-QAM 1/2 (ours) | 5.0 dB |
+| 4 | QPSK 3/5 | 4.5 dB | 4-QAM 3/5 | 6.0 dB |
+| 6 | 16-QAM 1/2 | 7.0 dB | | |
+| 7 | 16-QAM 3/5 | 9.5 dB | 16-QAM prot 0 | 10.0 dB |
+| 8 | 16-QAM 3/4 | 11.5 dB | 64-QAM prot 0 | 15.0 dB |
+| 9 | 64-QAM 3/5 | 14.0 dB | | |
+| 10 | 64-QAM 3/4 | 17.0 dB | | |
+| 11 | 64-QAM 5/6 | 18.5 dB | | |
+
+Modes 3 to 11 are within 0.5 dB of the cell thresholds plus 1.7 dB (the pilot and
+guard overhead). Modes 0 to 2 stop at the receiver: it does not lock below about
+1 dB, because acquisition and tracking need good FACs. This is step 3a.
 
 ## Open items
 

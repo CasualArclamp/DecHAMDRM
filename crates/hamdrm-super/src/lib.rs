@@ -15,9 +15,11 @@
 //! framing is not part of this crate yet (see `docs/DESIGN.md`, *SuperHAMDRM*).
 
 pub mod codec;
+pub mod frame;
 pub mod map;
 
 pub use codec::{Decoded, Decoder, Encoder};
+pub use frame::{GroupDecoder, GroupEncoder, GroupLayout, GroupResult};
 pub use map::Constellation;
 
 use decsat_core::{CodeRate, FecFrame};
@@ -111,6 +113,33 @@ impl Modcod {
         self.payload_bits() as f64 / self.cells() as f64
     }
 }
+
+/// The modes of SuperHAMDRM, from the most robust to the fastest. The index in this
+/// list is the mode number on the air (group header and FAC extension byte); new
+/// modes go at the end. Thresholds are Es/N0 on AWGN (`docs/DESIGN.md`).
+pub const LADDER: [Modcod; 12] = {
+    use Constellation::*;
+    const fn m(constellation: Constellation, num: u16, den: u16) -> Modcod {
+        Modcod {
+            constellation,
+            rate: (num, den),
+        }
+    }
+    [
+        m(Bpsk, 1, 4),  // 0.19 bit/cell, -6.25 dB
+        m(Qpsk, 1, 4),  // 0.38, -3.25 dB
+        m(Qpsk, 1, 3),  // 0.65, -0.75 dB
+        m(Qpsk, 1, 2),  // 0.87, 0.75 dB
+        m(Qpsk, 3, 5),  // 1.18, 3.0 dB
+        m(Qpsk, 2, 3),  // 1.31, 3.25 dB
+        m(Qam16, 1, 2), // 1.74, 6.0 dB
+        m(Qam16, 3, 5), // 2.36, 8.25 dB
+        m(Qam16, 3, 4), // 2.89, 10.25 dB
+        m(Qam64, 3, 5), // 3.54, 12.75 dB
+        m(Qam64, 3, 4), // 4.34, 15.5 dB
+        m(Qam64, 5, 6), // 4.87, 17.0 dB
+    ]
+};
 
 impl std::fmt::Display for Modcod {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

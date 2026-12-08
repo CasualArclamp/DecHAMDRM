@@ -117,6 +117,29 @@ impl Transmitter {
         self.msc_enc.encode(&bits, &mut msc_cells);
         let msc_cells = self.interleaver.push(&msc_cells);
 
+        let ext = if self.cfg.msc.qam == Qam::Qam4 && self.cfg.msc.protection == 0 {
+            // Our own 4-QAM rate 1/2 is flagged so that legacy receivers ignore it.
+            self.cfg.ext | crate::fac::EXT_QAM4_HALF
+        } else {
+            self.cfg.ext
+        };
+        self.emit_frame(&msc_cells, ext, out);
+    }
+
+    /// Modulate one transmission frame from its MSC cells as they go on the air
+    /// (no MLC, no cell interleaver): for the SuperHAMDRM modes, which make their
+    /// own cells. The FAC carries the extension byte `ext`.
+    pub fn push_cells(&mut self, msc_cells: &[Cplx], ext: u8, out: &mut Vec<f32>) {
+        assert_eq!(msc_cells.len(), self.map.msc_cells_per_frame);
+        self.emit_frame(msc_cells, ext, out);
+    }
+
+    /// MSC cells in a frame.
+    pub fn msc_cells(&self) -> usize {
+        self.map.msc_cells_per_frame
+    }
+
+    fn emit_frame(&mut self, msc_cells: &[Cplx], ext: u8, out: &mut Vec<f32>) {
         let fac = Fac {
             frame: self.frame,
             bandwidth: self.cfg.msc.layout.bandwidth,
@@ -125,12 +148,7 @@ impl Transmitter {
             protection: self.cfg.msc.protection,
             service: self.cfg.service,
             label: Fac::label_part(&self.cfg.label, self.frame),
-            // Our own 4-QAM rate 1/2 is flagged so that legacy receivers ignore it.
-            ext: if self.cfg.msc.qam == Qam::Qam4 && self.cfg.msc.protection == 0 {
-                self.cfg.ext | crate::fac::EXT_QAM4_HALF
-            } else {
-                self.cfg.ext
-            },
+            ext,
         };
         let mut fac_cells = Vec::new();
         self.fac_enc.encode(&fac.encode(), &mut fac_cells);
@@ -170,5 +188,62 @@ impl Transmitter {
         }
         debug_assert_eq!(mi, self.map.msc_cells_per_frame);
         self.frame = (self.frame + 1) % FRAMES_PER_SUPERFRAME as u8;
+    }
+}
+
+/// Transmitter of a SuperHAMDRM mode: groups of payload bytes → audio.
+///
+/// The OFDM signal, pilots and FAC are those of [`Transmitter`]; the MSC cells come
+/// from `hamdrm_super` (LDPC + BCH, group header, cell interleaver).
+pub struct SuperTransmitter {
+    tx: Transmitter,
+    enc: hamdrm_super::GroupEncoder,
+}
+
+impl SuperTransmitter {
+    /// `mode` is the index in `hamdrm_super::LADDER`. `None` for an unknown mode.
+    pub fn new(layout: crate::params::Layout, mode: usize, label: &str) -> Option<Self> {
+        // What the FAC says to legacy receivers: 4-QAM data, short interleaver.
+        let msc = MscConfig {
+            layout,
+            qam: Qam::Qam4,
+            protection: 1,
+            interleave: crate::params::Interleave::Short,
+        };
+        let tx = Transmitter::new(TxConfig::new(msc, label));
+        let enc = hamdrm_super::GroupEncoder::new(mode, tx.msc_cells())?;
+        Some(Self { tx, enc })
+    }
+
+    pub fn layout(&self) -> &hamdrm_super::GroupLayout {
+        self.enc.layout()
+    }
+
+    /// Payload bytes of one group.
+    pub fn group_bytes(&self) -> usize {
+        self.enc.layout().payload_bytes()
+    }
+
+    /// Seconds of audio for one group.
+    pub fn group_seconds(&self) -> Real {
+        self.enc.layout().frames as Real * 0.4
+    }
+
+    /// Set the output level and the audio frequency of carrier 0.
+    pub fn transmitter(&mut self) -> &mut Transmitter {
+        &mut self.tx
+    }
+
+    /// Modulate one group carrying `payload` ([`Self::group_bytes`] bytes; shorter is
+    /// zero padded). Appends 19 200 samples for each frame of the group to `out`.
+    pub fn push_group(&mut self, payload: &[u8], out: &mut Vec<f32>) {
+        let mut data = vec![0u8; self.group_bytes()];
+        let n = payload.len().min(data.len());
+        data[..n].copy_from_slice(&payload[..n]);
+        let cells = self.enc.encode(&data);
+        let ext = crate::fac::EXT_SUPER | self.enc.layout().mode as u8;
+        for frame in cells.chunks(self.tx.msc_cells()) {
+            self.tx.push_cells(frame, ext, out);
+        }
     }
 }

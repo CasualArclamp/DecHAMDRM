@@ -81,6 +81,16 @@ pub const EXT_QAM4_HALF: u8 = 0xA2;
 /// The extension byte is `0xA0` plus flags, so both extensions can be on (`0xA3`).
 const EXT_MAGIC: u8 = 0xA0;
 
+/// FAC extension byte of a SuperHAMDRM mode: `0xC0` plus the mode number (0 to 31) of
+/// `hamdrm_super::LADDER`. The other FAC fields then say 4-QAM data, which legacy
+/// receivers try and drop (the packet CRCs fail).
+pub const EXT_SUPER: u8 = 0xC0;
+
+/// The SuperHAMDRM mode number in extension byte `ext`, if it names one.
+pub fn super_mode(ext: u8) -> Option<usize> {
+    (ext & 0xE0 == EXT_SUPER).then_some((ext & 0x1F) as usize)
+}
+
 /// Whether extension byte `ext` carries the flag of `which` ([`EXT_NEURAL_VOICE`] or
 /// [`EXT_QAM4_HALF`]).
 pub fn ext_has(ext: u8, which: u8) -> bool {

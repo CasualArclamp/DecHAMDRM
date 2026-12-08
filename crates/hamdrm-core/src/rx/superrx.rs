@@ -1,0 +1,121 @@
+//! Receiver of the SuperHAMDRM modes: a [`Receiver`] that hands out the equalised
+//! cells of each frame, and a `hamdrm_super::GroupDecoder` that finds the groups in
+//! them and decodes the blocks.
+//!
+//! Synchronisation, channel estimation and the FAC are those of HamDRM. The FAC
+//! names the mode when it decodes; the group header names it too, and gives the
+//! start of the group and the noise level.
+
+use super::{FrameCells, Receiver, ReceiverConfig, ReceiverEvent};
+use crate::Real;
+use crate::fac::super_mode;
+use hamdrm_super::{Cell, GroupDecoder, GroupResult};
+
+/// Seconds in a transmission frame.
+const FRAME_S: Real = 0.4;
+
+/// What the receiver reports.
+#[derive(Debug, Clone)]
+pub enum SuperEvent {
+    /// An event of the HamDRM receiver below (signal found, FAC, restart, …).
+    Rx(ReceiverEvent),
+    /// One group: the payload of its blocks.
+    Group(GroupResult),
+}
+
+/// Audio in, groups out.
+pub struct SuperReceiver {
+    rx: Receiver,
+    groups: Option<GroupDecoder>,
+    /// Time stamp of the last frame.
+    last_time: Option<Real>,
+}
+
+impl SuperReceiver {
+    pub fn new(base: &ReceiverConfig) -> Self {
+        let cfg = ReceiverConfig {
+            frame_cells: true,
+            ..base.clone()
+        };
+        Self {
+            rx: Receiver::new(cfg),
+            groups: None,
+            last_time: None,
+        }
+    }
+
+    /// The HamDRM receiver below (status, plots).
+    pub fn receiver(&self) -> &Receiver {
+        &self.rx
+    }
+
+    /// The mode of the group lock.
+    pub fn mode(&self) -> Option<usize> {
+        self.groups.as_ref().and_then(GroupDecoder::mode)
+    }
+
+    /// Feed audio samples (48 kHz, or what the configuration says).
+    pub fn push(&mut self, samples: &[f32]) -> Vec<SuperEvent> {
+        let mut out = Vec::new();
+        for ev in self.rx.push(samples) {
+            match ev {
+                ReceiverEvent::Cells(f) => {
+                    out.extend(self.on_frame(f).into_iter().map(SuperEvent::Group))
+                }
+                ReceiverEvent::Restarted => {
+                    if let Some(g) = self.groups.as_mut() {
+                        g.reset();
+                    }
+                    self.last_time = None;
+                    out.push(SuperEvent::Rx(ReceiverEvent::Restarted));
+                }
+                ev => out.push(SuperEvent::Rx(ev)),
+            }
+        }
+        out
+    }
+
+    fn on_frame(&mut self, f: FrameCells) -> Vec<GroupResult> {
+        let mut out = Vec::new();
+        let Some(msc) = f.msc.as_deref() else {
+            // A frame without its cells is a lost frame.
+            if let Some(g) = self.groups.as_mut() {
+                out.extend(g.push(None));
+            }
+            self.last_time = Some(f.time_s);
+            return out;
+        };
+        if self.groups.as_ref().map(GroupDecoder::n_mux) != Some(msc.len()) {
+            self.groups = Some(GroupDecoder::new(msc.len()));
+            self.last_time = None;
+        }
+        let Some(g) = self.groups.as_mut() else {
+            return out;
+        };
+        // Frames that the receiver did not give (a resynchronisation) are lost
+        // frames, so the group count stays right.
+        if let Some(last) = self.last_time {
+            let gap = ((f.time_s - last) / FRAME_S).round() as i64 - 1;
+            if (1..=40).contains(&gap) {
+                for _ in 0..gap {
+                    out.extend(g.push(None));
+                }
+            } else if gap != 0 {
+                g.reset();
+            }
+        }
+        self.last_time = Some(f.time_s);
+        if let Some(fac) = &f.fac {
+            g.set_hint(super_mode(fac.ext));
+        }
+        let cells: Vec<Cell> = msc
+            .iter()
+            .map(|c| Cell {
+                sig: c.sig,
+                weight: c.chan,
+            })
+            .collect();
+        out.extend(g.push(Some(&cells)));
+        out
+    }
+}

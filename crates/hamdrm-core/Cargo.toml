@@ -9,5 +9,6 @@ rust-version.workspace = true
 
 [dependencies]
 decdrm-core.workspace = true
+hamdrm-super.workspace = true
 num-complex.workspace = true
 rustfft.workspace = true
