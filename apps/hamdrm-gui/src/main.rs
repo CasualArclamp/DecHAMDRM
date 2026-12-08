@@ -345,6 +345,12 @@ impl App {
                         &self.prefs.input,
                     ))));
             }
+            Some(rxcard::DiversityAction::LiveIq) => {
+                self.engine
+                    .send(Command::SetInput(Input::IqSound(none_if_empty(
+                        &self.prefs.input,
+                    ))));
+            }
             Some(rxcard::DiversityAction::RealTime(on)) => {
                 self.iq_real_time = on;
                 self.engine
@@ -1311,10 +1317,14 @@ impl App {
         let input_changed = before.3 != self.prefs.input;
         let output_changed = before.4 != self.prefs.output;
         if apply || input_changed {
-            self.engine
-                .send(Command::SetInput(Input::Sound(none_if_empty(
-                    &self.prefs.input,
-                ))));
+            let dev = none_if_empty(&self.prefs.input);
+            match &self.view.diversity {
+                // Live I/Q stays live I/Q, on the new device.
+                Some(d) if d.live => self.engine.send(Command::SetInput(Input::IqSound(dev))),
+                // I/Q recordings keep playing when the device did not change.
+                Some(_) if !input_changed => {}
+                _ => self.engine.send(Command::SetInput(Input::Sound(dev))),
+            }
         }
         if apply || output_changed {
             self.engine
@@ -1581,6 +1591,7 @@ fn main() -> eframe::Result {
         (None, 1.0, None, None, 10.0);
     // --iq: the files are I/Q recordings of one AM broadcast, combined.
     let (mut iq, mut files) = (false, Vec::new());
+    let mut iq_device: Option<String> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--speed" => speed = args.next().and_then(|v| v.parse().ok()).unwrap_or(1.0),
@@ -1595,6 +1606,8 @@ fn main() -> eframe::Result {
             "--prot" => tx_prot = args.next().and_then(|v| v.parse().ok()),
             "--hybrid-fetch" => hybrid_fetch = true,
             "--iq" => iq = true,
+            // Live I/Q from this stereo input device (also in unattended runs).
+            "--iq-device" => iq_device = args.next(),
             _ => {
                 files.push(PathBuf::from(&a));
                 file = Some(PathBuf::from(a));
@@ -1629,6 +1642,7 @@ fn main() -> eframe::Result {
             path: p.clone(),
             speed,
         },
+        None if iq_device.is_some() => Input::IqSound(iq_device.clone()),
         // Unattended runs without a file listen to nothing.
         None if unattended => Input::None,
         None => Input::Sound(none_if_empty(&prefs.input)),

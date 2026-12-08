@@ -315,7 +315,10 @@ keeps the position). Each branch has a row with its SNR and its share of
 the combining weight. The card shows the best branch's synchronisation figures and
 the constellation of the combined cells. Unattended:
 `dechamdrm-gui --iq A.wav B.wav --speed 4 --screenshot X.png --after 14`.
-The window has no live I/Q input (a stereo sound device) yet.
+*Live I/Q* (2026-12-08) receives I/Q from the input device of the settings in
+stereo (`Input::IqSound`: I left, Q right, 48 kHz), as a receiver with an I/Q audio
+output gives. Unattended: `dechamdrm-gui --iq-device "CABLE-A Output" …`. Checked
+with a recording played into a virtual cable: both sidebands lock and combine.
 
 ### A third recording and the noise of each carrier (2026-12-08)
 
@@ -366,5 +369,5 @@ A shape from the cells of decoded blocks is a possible next step.
 - A BSR request that is repeated on air is reported once per copy.
 - Receiver status after the signal ends keeps the last figures (MER from noise-only
   symbols); show "signal lost" instead.
-- Diversity: live I/Q input (stereo sound device) in the window; one common
-  synchronisation for all branches; automatic search for the AM carrier.
+- Diversity: one common synchronisation for all branches; automatic search for the
+  AM carrier; live I/Q from two devices at the same time.
