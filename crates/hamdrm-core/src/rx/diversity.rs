@@ -95,6 +95,22 @@ pub struct DiversityStats {
     pub snr_db: Vec<Option<Real>>,
 }
 
+/// What went into one decoded frame and what came out, for diagnosis tools
+/// ([`DiversityReceiver::keep_taps`]).
+#[derive(Debug, Clone)]
+pub struct FrameTap {
+    /// The frame number.
+    pub n: i64,
+    /// Each branch's frame (`None`: the branch did not give it).
+    pub branches: Vec<Option<FrameCells>>,
+    /// The cells the decoder took (combined, before the deinterleaver).
+    pub combined: Vec<EqCell>,
+    /// The bytes decoded at this frame and the same bits encoded again (the cells of
+    /// one interleaver block as sent, if the decoding was right).
+    pub bytes: Vec<u8>,
+    pub reencoded: Vec<Cplx>,
+}
+
 /// Pairs the branches' frames and decodes the combination. Use it through
 /// [`DiversityReceiver`].
 pub struct Combiner {
@@ -123,6 +139,12 @@ pub struct Combiner {
     gap: bool,
     last_cells: Vec<Cplx>,
     stats: DiversityStats,
+    /// Kept frames, when a diagnosis tool asked for them.
+    taps: Option<Vec<FrameTap>>,
+    tap: Option<FrameTap>,
+    /// Per branch: how its noise is spread over the carriers.
+    shapes: Vec<NoiseShape>,
+    flat_noise: bool,
 }
 
 impl Combiner {
@@ -150,6 +172,10 @@ impl Combiner {
             missing: 0,
             gap: true,
             last_cells: Vec::new(),
+            taps: None,
+            tap: None,
+            shapes: vec![NoiseShape::default(); n],
+            flat_noise: std::env::var_os("HAMDRM_FLAT_NOISE").is_some(),
             stats: DiversityStats {
                 frames_by_branches: vec![0; n + 1],
                 branch_frames: vec![0; n],
@@ -351,6 +377,26 @@ impl Combiner {
 
     fn decode(&mut self, n: i64, out: &mut Vec<ReceiverEvent>) {
         let slot = self.slots.remove(&n).unwrap_or_default();
+        if self.taps.is_some() {
+            self.tap = Some(FrameTap {
+                n,
+                branches: if slot.is_empty() {
+                    vec![None; self.branch_input.len()]
+                } else {
+                    slot.clone()
+                },
+                combined: Vec::new(),
+                bytes: Vec::new(),
+                reencoded: Vec::new(),
+            });
+        }
+        self.decode_slot(&slot, out);
+        if let (Some(taps), Some(tap)) = (self.taps.as_mut(), self.tap.take()) {
+            taps.push(tap);
+        }
+    }
+
+    fn decode_slot(&mut self, slot: &[Option<FrameCells>], out: &mut Vec<ReceiverEvent>) {
         let frames: Vec<(usize, &FrameCells)> = slot
             .iter()
             .enumerate()
@@ -436,22 +482,54 @@ impl Combiner {
         };
         let want = dec.cells();
         let mut used = Vec::new();
-        let mut sets: Vec<&[EqCell]> = Vec::new();
+        let mut plain: Vec<&FrameCells> = Vec::new();
         for &(b, f) in &frames {
             if f.bandwidth == cfg.layout.bandwidth
-                && let Some(c) = f.msc.as_deref()
-                && c.len() == want
+                && f.msc.as_ref().is_some_and(|c| c.len() == want)
             {
                 used.push(b);
-                sets.push(c);
+                plain.push(f);
             }
         }
-        if sets.is_empty() {
+        if plain.is_empty() {
             self.lost_frame(out);
             return;
         }
-        self.stats.frames_by_branches[sets.len()] += 1;
-        let mixed = combine(&sets, cfg.qam.mapping());
+        self.stats.frames_by_branches[plain.len()] += 1;
+        // Each cell's weight goes down by the relative noise of its carrier, so the
+        // one noise figure of a branch in `combine` is right on all carriers.
+        let whitened: Vec<Vec<EqCell>> = used
+            .iter()
+            .zip(&plain)
+            .map(|(&b, f)| {
+                let cells = f.msc.as_deref().unwrap_or_default();
+                let shape = self.shapes[b].relative();
+                if self.flat_noise || shape.is_empty() || f.msc_carrier.len() != cells.len() {
+                    return cells.to_vec();
+                }
+                cells
+                    .iter()
+                    .zip(&f.msc_carrier)
+                    .map(|(c, &k)| EqCell {
+                        sig: c.sig,
+                        chan: c.chan / shape.get(k as usize).copied().unwrap_or(1.0),
+                    })
+                    .collect()
+            })
+            .collect();
+        let sets: Vec<&[EqCell]> = whitened.iter().map(Vec::as_slice).collect();
+        let mapping = cfg.qam.mapping();
+        let mixed = combine(&sets, mapping);
+        let decided: Vec<Cplx> = mixed
+            .cells
+            .iter()
+            .map(|c| mapping.nearest(c.sig).1)
+            .collect();
+        for (&b, f) in used.iter().zip(&plain) {
+            if let Some(cells) = f.msc.as_deref() {
+                self.shapes[b].update(cells, &f.msc_carrier, &decided);
+            }
+        }
         self.stats.shares.iter_mut().for_each(|s| *s = 0.0);
         self.stats.snr_db.iter_mut().for_each(|s| *s = None);
         for (i, &b) in used.iter().enumerate() {
@@ -527,6 +605,11 @@ impl Combiner {
             .map(|b| b.iter().fold(0u8, |acc, &x| (acc << 1) | (x & 1)))
             .collect();
         let fac_ok = fac_cfg == Some(config);
+        if let Some(tap) = self.tap.as_mut() {
+            tap.combined = cells.to_vec();
+            tap.bytes.clone_from(&bytes);
+            tap.reencoded = d.reencoded;
+        }
         out.push(ReceiverEvent::Msc(MscFrame {
             bytes,
             bits,
@@ -574,6 +657,72 @@ fn best_match<'a>(frame: &[u8], candidates: impl Iterator<Item = (&'a [u8], i64)
     }
     best.filter(|&(a, _)| a >= 0.25 + 6.0 * sd && a - second >= 3.0 * sd)
         .map(|(_, n)| n)
+}
+
+/// How the noise of a branch is spread over the carriers: the mean squared error
+/// of the received cells per carrier, with a slow forgetting average. A broadcast
+/// channel often has more noise or interference at one end of the band; one noise
+/// figure for the whole frame then gives the bad carriers too much weight.
+#[derive(Debug, Clone, Default)]
+struct NoiseShape {
+    err: Vec<Real>,
+    count: Vec<Real>,
+}
+
+impl NoiseShape {
+    /// What stays of the sums after one frame (about 4 s of memory).
+    const KEEP: Real = 0.9;
+    /// Cells per carrier before the shape is used.
+    const MIN_COUNT: Real = 30.0;
+    /// Carriers on each side in the smoothing.
+    const SPAN: usize = 2;
+    /// The smallest relative noise of a carrier.
+    const FLOOR: Real = 0.1;
+
+    /// Add a frame: `cells` (equalised, own weights) against the decisions made
+    /// from the combination. |z − d|²·|H|² is the noise power as received.
+    fn update(&mut self, cells: &[EqCell], carriers: &[u16], decided: &[Cplx]) {
+        if carriers.len() != cells.len() || decided.len() != cells.len() {
+            return;
+        }
+        let n = carriers.iter().max().map_or(0, |&m| m as usize + 1);
+        if n != self.err.len() {
+            self.err = vec![0.0; n];
+            self.count = vec![0.0; n];
+        }
+        self.err.iter_mut().for_each(|e| *e *= Self::KEEP);
+        self.count.iter_mut().for_each(|c| *c *= Self::KEEP);
+        for ((c, &k), d) in cells.iter().zip(carriers).zip(decided) {
+            if c.chan > 0.0 {
+                self.err[k as usize] += (c.sig - d).norm_sqr() * c.chan;
+                self.count[k as usize] += 1.0;
+            }
+        }
+    }
+
+    /// The noise of each carrier relative to the mean over the carriers; empty
+    /// while there is too little to go on.
+    fn relative(&self) -> Vec<Real> {
+        let n = self.err.len();
+        let total: Real = self.count.iter().sum();
+        if n == 0 || total < Self::MIN_COUNT * n as Real {
+            return Vec::new();
+        }
+        let mut v: Vec<Real> = (0..n)
+            .map(|c| {
+                let (lo, hi) = (c.saturating_sub(Self::SPAN), (c + Self::SPAN).min(n - 1));
+                let e: Real = self.err[lo..=hi].iter().sum();
+                let k: Real = self.count[lo..=hi].iter().sum();
+                if k > 0.0 { e / k } else { 0.0 }
+            })
+            .collect();
+        let mean = v.iter().sum::<Real>() / n as Real;
+        if mean <= 0.0 {
+            return Vec::new();
+        }
+        v.iter_mut().for_each(|x| *x = (*x / mean).max(Self::FLOOR));
+        v
+    }
 }
 
 /// A combination of several branches' cells.
@@ -780,6 +929,20 @@ impl DiversityReceiver {
         self.comb.last_cells()
     }
 
+    /// Keep every decoded frame's inputs and result ([`Self::take_taps`]).
+    pub fn keep_taps(&mut self) {
+        self.comb.taps = Some(Vec::new());
+    }
+
+    /// The frames kept since the last call.
+    pub fn take_taps(&mut self) -> Vec<FrameTap> {
+        self.comb
+            .taps
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// The branch with the largest share of the last frame (branch 0 before the
     /// first frame): the one whose synchronisation figures and plots to show.
     pub fn best_branch(&self) -> usize {
@@ -808,5 +971,40 @@ impl DiversityReceiver {
             st.label = Some(l);
         }
         st
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noise_shape_follows_the_noisy_carriers() {
+        let mut shape = NoiseShape::default();
+        // Five cells of each carrier in a frame.
+        let carriers: Vec<u16> = (0..200u16).map(|i| i % 40).collect();
+        let sent = Cplx::new(1.0, 1.0);
+        let decided = vec![sent; 200];
+        assert!(shape.relative().is_empty());
+        for frame in 0..60 {
+            // Carriers 0 to 19 have an error 3 times as large as the others.
+            let cells: Vec<EqCell> = (0..200)
+                .map(|i| {
+                    let c = i % 40;
+                    let e = if c < 20 { 0.3 } else { 0.1 };
+                    let sign = if (i / 40 + frame) % 2 == 0 { 1.0 } else { -1.0 };
+                    EqCell {
+                        sig: sent + Cplx::new(sign * e, 0.0),
+                        chan: 1.0,
+                    }
+                })
+                .collect();
+            shape.update(&cells, &carriers, &decided);
+        }
+        let r = shape.relative();
+        assert_eq!(r.len(), 40);
+        assert!((r[5] / r[35] - 9.0).abs() < 0.5, "{} {}", r[5], r[35]);
+        let mean = r.iter().sum::<Real>() / 40.0;
+        assert!((mean - 1.0).abs() < 1e-9);
     }
 }

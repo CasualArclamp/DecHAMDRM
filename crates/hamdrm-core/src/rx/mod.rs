@@ -217,6 +217,11 @@ pub struct FrameCells {
     pub fac: Option<Fac>,
     /// The MSC cells of the frame, when collected from its first symbol on.
     pub msc: Option<Vec<EqCell>>,
+    /// The channel estimate at each MSC cell (same order): cell × this = what was
+    /// received.
+    pub msc_chan: Vec<Cplx>,
+    /// The carrier index of each MSC cell (same order).
+    pub msc_carrier: Vec<u16>,
 }
 
 /// Something the receiver produced.
@@ -720,6 +725,8 @@ impl Receiver {
             fac,
             fac_cells,
             msc,
+            msc_chan,
+            msc_carrier,
             gap,
         } = fe;
         let fac_cfg = fac.as_ref().map(|f| f.msc_config(self.mode));
@@ -733,6 +740,8 @@ impl Receiver {
                 fac_cells,
                 fac: fac.clone(),
                 msc: msc.clone(),
+                msc_chan,
+                msc_carrier,
             }));
         }
         match fac {

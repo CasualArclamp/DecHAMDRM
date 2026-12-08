@@ -3,9 +3,9 @@
 //! Port of DecDRM's `rx/mscdec.rs`; HamDRM has one stream and no protection parts,
 //! so the frame is just `iNumDecodedBitsMSC` bits.
 
-use crate::Real;
 use crate::mlc::{MlcDecoder, MlcEncoder, MlcParams};
 use crate::params::{MscConfig, Qam};
+use crate::{Cplx, Real};
 use decdrm_core::fec::qam::{EqCell, MetricKind};
 use decdrm_core::interleave::CellDeinterleaver;
 use decdrm_core::tables::{QAM4, QAM16, QAM64_SM};
@@ -21,6 +21,9 @@ pub(crate) struct DecodedMsc {
     /// point differs from the re-encoded decoded bits: the cell error rate before
     /// FEC, if the decoding was right.
     pub cell_error_rate: Real,
+    /// The decoded bits encoded again: the cells as sent, if the decoding was right
+    /// (deinterleaved order).
+    pub reencoded: Vec<Cplx>,
 }
 
 pub(crate) struct MscDecoder {
@@ -95,6 +98,7 @@ impl MscDecoder {
             path_metrics,
             complete,
             cell_error_rate,
+            reencoded: reenc,
         })
     }
 }

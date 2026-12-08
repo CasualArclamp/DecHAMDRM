@@ -315,6 +315,48 @@ the constellation of the combined cells. Unattended:
 `dechamdrm-gui --iq A.wav B.wav --speed 4 --screenshot X.png --after 14`.
 The window has no live I/Q input (a stereo sound device) yet.
 
+### A third recording and the noise of each carrier (2026-12-08)
+
+A third recording of the same broadcast (`DRM3.wav`) decoded much worse than its
+out-of-band noise says: (S+N)/N is 11 dB, but the cells have 2 to 4 dB.
+
+The diagnosis tool is `cargo run --release -p hamdrm-engine --example chandiag -- A.wav …`.
+It decodes all recordings together, encodes each block with a good CRC again and
+puts the sent cells back in frame order. With the sent cells it measures:
+
+- the SNR with the receiver's channel estimate and with a channel fitted to the
+  known cells (the genie);
+- the genie SNR for each carrier and each symbol of the frame;
+- the coherence of the error between two branches.
+
+Findings:
+
+- Channel estimation loses 0.5 to 0.7 dB in all three recordings. It is not the cause.
+- In DRM3 the SNR goes from about 0 dB at the carriers nearest to the AM carrier to
+  8 dB at the far end of the band. The noise is in the band, not the channel.
+- The error of the upper sideband has no relation to the error of the lower one
+  (coherence 0.07, mirrored 0.04, chance 0.04). The noise is thus not a second AM
+  station on the frequency, and not phase noise or hum on the carrier (the in-phase
+  and quadrature parts next to the carrier are equal).
+- The spectrum shows a pedestal 5 dB below the signal from the carrier to the band
+  edge. Its source is not known.
+
+The fix: the combiner keeps the mean squared error of each carrier for each branch
+(`NoiseShape`, 4 s memory, smoothed over 5 carriers) and divides each cell's weight
+by the relative noise of its carrier. One noise figure for a frame gave the bad
+carriers too much weight in the sum and in the decoder's metrics.
+`HAMDRM_FLAT_NOISE=1` is the A/B switch.
+
+| DRM3, packets with a good CRC | Flat noise | Noise of each carrier |
+|---|---|---|
+| Upper sideband | 17 of 217 | 27 of 217 |
+| Lower sideband | 11 of 216 | 14 of 216 |
+| Two sidebands | 148 of 218, file | 169 of 218, file |
+
+DRM1, DRM2 and the copies with added white noise do not change (at most one packet).
+The shape comes from decisions, so it is too flat where a carrier has many errors.
+A shape from the cells of decoded blocks is a possible next step.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.
