@@ -415,6 +415,36 @@ cells. Mode B at 2.5 kHz has 872 MSC cells in a frame of 400 ms, so a QPSK block
 
 Measure: `cargo run --release -p hamdrm-super --example sweep -- awgn|fading [blocks]`.
 
+AWGN on the cells (2026-12-08, 100 blocks for each point, at most 1 % of blocks bad,
+0.25 dB grid; Es/N0 of a cell, without the pilot and guard overhead, which is the
+same for both chains):
+
+| HamDRM code | Bits/cell | Threshold | SuperHAMDRM code of like rate | Bits/cell | Threshold | Gain |
+|---|---|---|---|---|---|---|
+| 4-QAM 1/2 (ours) | 0.99 | 3.5 dB | QPSK 8/15 | 1.05 | 2.5 dB | 1.0 dB |
+| 4-QAM 3/5 | 1.18 | 5.0 dB | QPSK 3/5 | 1.18 | 3.0 dB | 2.0 dB |
+| 16-QAM prot 0 | 1.98 | 8.75 dB | 16-QAM 8/15 | 2.09 | 7.5 dB | 1.25 dB |
+| 16-QAM prot 1 | 2.47 | 10.5 dB | 16-QAM 2/3 | 2.63 | 9.0 dB | 1.5 dB |
+| 64-QAM prot 0 | 2.97 | 13.75 dB | 64-QAM 8/15 | 3.14 | 11.5 dB | 2.25 dB |
+| 64-QAM prot 1 | 3.55 | 15.0 dB | 64-QAM 3/5 | 3.54 | 12.75 dB | 2.25 dB |
+
+The new low end, which HamDRM does not have:
+
+| Code | Bits/cell | Threshold |
+|---|---|---|
+| QPSK 1/2 | 0.87 | 0.75 dB |
+| QPSK 1/3 | 0.65 | -0.75 dB |
+| QPSK 1/4 | 0.38 | -3.25 dB |
+| BPSK 1/3 | 0.32 | -3.75 dB |
+| BPSK 1/4 | 0.19 | -6.25 dB |
+
+Notes: the gain on AWGN is 1 to 2.25 dB at equal rate; the K = 7 code is good on
+AWGN. A larger gain is expected in fading, where the long code and the erasure
+handling count. Low rates on 16-QAM and 64-QAM are worse than QPSK at the same
+bits/cell, so the ladder uses QPSK up to about 1.3 bits/cell. The receiver's
+synchronisation, pilots and FAC must also work at the new low SNR; that is not in
+these figures.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.
