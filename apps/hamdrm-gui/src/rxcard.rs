@@ -375,12 +375,20 @@ pub enum DiversityAction {
     AddRecording,
     /// Go back to the sound card.
     SoundCard,
+    /// Receive live I/Q from the stereo input device.
+    LiveIq,
+    /// Play the recordings in real time (true) or as fast as they decode.
+    RealTime(bool),
 }
 
 /// The diversity part of the card: one row per branch (a sideband of an I/Q
 /// recording) with its SNR, its share of the combining weight as a bar, and the
 /// buttons that open recordings. Without a diversity input only the button shows.
-pub fn diversity(ui: &mut Ui, d: Option<&DiversityView>) -> Option<DiversityAction> {
+pub fn diversity(
+    ui: &mut Ui,
+    d: Option<&DiversityView>,
+    real_time: bool,
+) -> Option<DiversityAction> {
     let mut action = None;
     ui.add_space(4.0);
     if let Some(d) = d {
@@ -438,23 +446,49 @@ pub fn diversity(ui: &mut Ui, d: Option<&DiversityView>) -> Option<DiversityActi
             ui.add_space(2.0);
         }
     }
-    ui.horizontal(|ui| {
+    let live = d.is_some_and(|d| d.live);
+    ui.horizontal_wrapped(|ui| {
         if ui
             .small_button("Open I/Q…")
             .on_hover_text(
-                "Receive I/Q recordings (stereo WAV: I left, Q right) of an AM broadcast \
-                 that has a HamDRM signal in its audio. Pick two or more recordings of \
-                 the same transmission to combine them.",
+                "Receive I/Q recordings (stereo WAV: I left, Q right) of an AM broadcast                  that has a HamDRM signal in its audio. Pick two or more recordings of                  the same transmission to combine them.",
             )
             .clicked()
         {
             action = Some(DiversityAction::OpenIq);
         }
+        if ui
+            .add(egui::Button::selectable(live, "Live I/Q").small())
+            .on_hover_text(
+                "Receive live I/Q from the input device of the settings, in stereo                  (I left, Q right, 48 kHz). Tune the receiver so that the AM carrier                  is within 100 Hz of the centre. The two sidebands are combined.",
+            )
+            .clicked()
+        {
+            action = Some(if live {
+                DiversityAction::SoundCard
+            } else {
+                DiversityAction::LiveIq
+            });
+        }
+        if !live
+            && ui
+                .add(egui::Button::selectable(real_time, "Real time").small())
+                .on_hover_text(
+                    "On: the recordings play at the speed of the broadcast, as a live                      signal does. Off: they decode as fast as the computer can. A change                      keeps the position in the recordings.",
+                )
+                .clicked()
+        {
+            action = Some(DiversityAction::RealTime(!real_time));
+        }
         if d.is_some() {
-            if ui.small_button("Add recording…").clicked() {
+            if !live && ui.small_button("Add recording…").clicked() {
                 action = Some(DiversityAction::AddRecording);
             }
-            if ui.small_button("Sound card").clicked() {
+            if ui
+                .small_button("Sound card")
+                .on_hover_text("Go back to the usual audio input (one channel).")
+                .clicked()
+            {
                 action = Some(DiversityAction::SoundCard);
             }
         }

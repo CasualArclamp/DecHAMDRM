@@ -53,6 +53,9 @@ pub enum Input {
     /// HamDRM signal in its audio: the sidebands of all of them are combined
     /// (`hamdrm_core::rx::diversity`).
     Iq { paths: Vec<PathBuf>, speed: f64 },
+    /// A stereo sound card input with live I/Q (I left, Q right) of an AM broadcast,
+    /// as a receiver with an I/Q audio output gives. The two sidebands are combined.
+    IqSound(Option<String>),
     /// No input (transmit only).
     None,
 }
@@ -116,6 +119,9 @@ pub enum Command {
     StopTx,
     /// Change the input (restarts the receiver).
     SetInput(Input),
+    /// The play speed of I/Q recordings, × real time (0 = as fast as possible).
+    /// The position in the recordings stays.
+    SetIqSpeed(f64),
     SetPtt(PttConfig),
     SetOutput(Option<String>),
     /// Voice transmission on (start) or off (flush and stop).
@@ -264,6 +270,10 @@ pub struct DiversityView {
     pub fac_rescued: u64,
     /// The recordings of the input.
     pub paths: Vec<PathBuf>,
+    /// Play speed, × real time (0 = as fast as possible).
+    pub speed: f64,
+    /// The input is a sound card, not recordings.
+    pub live: bool,
 }
 
 /// Handle to the worker thread.
@@ -326,6 +336,8 @@ enum Source {
         speed: f64,
         started: Instant,
     },
+    /// Live I/Q from a stereo device.
+    IqSound(InputStream),
     None,
 }
 
@@ -449,6 +461,40 @@ impl Worker {
                         self.log(format!("input: {n}"));
                         self.set_names(Some(n), None);
                         self.source = Source::Sound(s);
+                    }
+                    Ok(s) => {
+                        err = Some(format!(
+                            "{} runs at {} Hz; 48 kHz needed",
+                            s.device_name(),
+                            s.format().sample_rate
+                        ))
+                    }
+                    Err(e) => err = Some(format!("input: {e}")),
+                }
+            }
+            Input::IqSound(dev) => {
+                let o = InputOptions {
+                    device: dev.clone(),
+                    sample_rate: Some(RATE),
+                    channels: Some(2),
+                    ..Default::default()
+                };
+                match InputStream::open(&o) {
+                    Ok(s) if s.format().sample_rate == RATE && s.format().channels == 2 => {
+                        let n = s.device_name().to_string();
+                        self.log(format!("input: I/Q {n}"));
+                        self.set_names(Some(format!("I/Q {n}")), None);
+                        self.div =
+                            Some(DiversityReceiver::new(&[DiversityInput::Iq], &self.opts.rx));
+                        self.div_names = vec!["Upper sideband".into(), "Lower sideband".into()];
+                        self.source = Source::IqSound(s);
+                    }
+                    Ok(s) if s.format().channels != 2 => {
+                        err = Some(format!(
+                            "{} has {} channel(s); I/Q needs a stereo input",
+                            s.device_name(),
+                            s.format().channels
+                        ))
                     }
                     Ok(s) => {
                         err = Some(format!(
@@ -684,6 +730,26 @@ impl Worker {
                 self.speaker = None;
             }
             Command::SetInput(i) => self.open_input(i),
+            Command::SetIqSpeed(new) => {
+                if let Source::Iq {
+                    pos,
+                    speed,
+                    started,
+                    ..
+                } = &mut self.source
+                {
+                    *speed = new.max(0.0);
+                    // The clock starts again so that the position now is on time.
+                    let now = Instant::now();
+                    *started = if *speed > 0.0 {
+                        let played =
+                            Duration::from_secs_f64(*pos as f64 / (*speed * f64::from(RATE)));
+                        now.checked_sub(played).unwrap_or(now)
+                    } else {
+                        now
+                    };
+                }
+            }
             Command::SetPtt(p) => {
                 self.opts.ptt = p.clone();
                 self.ptt = Arc::new(Ptt::open(p));
@@ -737,7 +803,7 @@ impl Worker {
             self.keyed = false;
         }
         // Discard what the input captured during TX, then listen again.
-        if let Source::Sound(s) = &mut self.source {
+        if let Source::Sound(s) | Source::IqSound(s) = &mut self.source {
             let n = s.available_frames();
             let _ = s.read(n);
         }
@@ -782,6 +848,22 @@ impl Worker {
             self.receive_iq_step();
             return;
         }
+        if let Source::IqSound(s) = &mut self.source {
+            if s.available_frames() < 1920 {
+                std::thread::sleep(Duration::from_millis(5));
+                return;
+            }
+            let block = s.read(1920);
+            let events = match self.div.as_mut() {
+                Some(div) => div.push(0, &block),
+                None => Vec::new(),
+            };
+            self.show_iq(&block);
+            for ev in events {
+                self.rx_event(ev);
+            }
+            return;
+        }
         let block = match &mut self.source {
             Source::Sound(s) => {
                 // 40 ms blocks: the plots follow the signal symbol by symbol.
@@ -814,7 +896,7 @@ impl Worker {
                 *pos = end;
                 b
             }
-            Source::Iq { .. } | Source::None => {
+            Source::Iq { .. } | Source::IqSound(_) | Source::None => {
                 std::thread::sleep(Duration::from_millis(20));
                 return;
             }
@@ -872,31 +954,32 @@ impl Worker {
                     events.extend(div.push(i, &r[from..to]));
                 }
             }
-            // The waterfall and the level show the first recording's in-phase
-            // part: the two sidebands folded onto the audio band.
             let r = &recs[0];
-            let block: Vec<f32> = r[(*pos * 2).min(r.len())..(end * 2).min(r.len())]
-                .iter()
-                .step_by(2)
-                .copied()
-                .collect();
+            let block = r[(*pos * 2).min(r.len())..(end * 2).min(r.len())].to_vec();
             *pos = end;
-            if !block.is_empty() {
-                let mean = block.iter().sum::<f32>() / block.len() as f32;
-                // Without the carrier (a DC term here).
-                let block: Vec<f32> = block.iter().map(|v| v - mean).collect();
-                let p = block
-                    .iter()
-                    .map(|v| f64::from(*v) * f64::from(*v))
-                    .sum::<f64>()
-                    / block.len() as f64;
-                self.input_db = 10.0 * (p + 1e-12).log10();
-                self.wf.push(&block, &mut self.new_rows);
-            }
+            self.show_iq(&block);
         }
         for ev in events {
             self.rx_event(ev);
         }
+    }
+
+    /// The waterfall and the level show the in-phase part of interleaved I/Q: the
+    /// two sidebands folded onto the audio band, without the carrier (a DC term).
+    fn show_iq(&mut self, iq: &[f32]) {
+        let block: Vec<f32> = iq.iter().step_by(2).copied().collect();
+        if block.is_empty() {
+            return;
+        }
+        let mean = block.iter().sum::<f32>() / block.len() as f32;
+        let block: Vec<f32> = block.iter().map(|v| v - mean).collect();
+        let p = block
+            .iter()
+            .map(|v| f64::from(*v) * f64::from(*v))
+            .sum::<f64>()
+            / block.len() as f64;
+        self.input_db = 10.0 * (p + 1e-12).log10();
+        self.wf.push(&block, &mut self.new_rows);
     }
 
     fn rx_event(&mut self, ev: ReceiverEvent) {
@@ -1262,6 +1345,11 @@ impl Worker {
                     Input::Iq { paths, .. } => paths.clone(),
                     _ => Vec::new(),
                 },
+                speed: match &self.source {
+                    Source::Iq { speed, .. } => *speed,
+                    _ => 0.0,
+                },
+                live: matches!(self.source, Source::IqSound(_)),
             }
         });
         let mut objects = Vec::new();

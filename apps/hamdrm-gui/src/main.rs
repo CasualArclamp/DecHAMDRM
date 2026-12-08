@@ -62,6 +62,8 @@ struct App {
     prefs: Prefs,
     /// Prefs are saved only on interactive runs.
     save_prefs: bool,
+    /// I/Q recordings play in real time, not as fast as they decode.
+    iq_real_time: bool,
     queue: Vec<PathBuf>,
     wf_tex: Option<TextureHandle>,
     wf_pixels: Vec<Color32>,
@@ -291,11 +293,13 @@ impl App {
         }
     }
 
-    /// Receive these I/Q recordings from their start, as fast as they decode.
+    /// Receive these I/Q recordings from their start: in real time, or as fast as
+    /// they decode.
     fn open_iq(&mut self, paths: Vec<PathBuf>) {
         if !paths.is_empty() {
+            let speed = if self.iq_real_time { 1.0 } else { 0.0 };
             self.engine
-                .send(Command::SetInput(Input::Iq { paths, speed: 0.0 }));
+                .send(Command::SetInput(Input::Iq { paths, speed }));
         }
     }
 
@@ -313,7 +317,7 @@ impl App {
             },
         );
         let wav = || rfd::FileDialog::new().add_filter("WAV recordings", &["wav"]);
-        match rxcard::diversity(ui, self.view.diversity.as_ref()) {
+        match rxcard::diversity(ui, self.view.diversity.as_ref(), self.iq_real_time) {
             Some(rxcard::DiversityAction::OpenIq) => {
                 if let Some(paths) = wav().pick_files() {
                     self.open_iq(paths);
@@ -340,6 +344,17 @@ impl App {
                     .send(Command::SetInput(Input::Sound(none_if_empty(
                         &self.prefs.input,
                     ))));
+            }
+            Some(rxcard::DiversityAction::LiveIq) => {
+                self.engine
+                    .send(Command::SetInput(Input::IqSound(none_if_empty(
+                        &self.prefs.input,
+                    ))));
+            }
+            Some(rxcard::DiversityAction::RealTime(on)) => {
+                self.iq_real_time = on;
+                self.engine
+                    .send(Command::SetIqSpeed(if on { 1.0 } else { 0.0 }));
             }
             None => {}
         }
@@ -1302,10 +1317,14 @@ impl App {
         let input_changed = before.3 != self.prefs.input;
         let output_changed = before.4 != self.prefs.output;
         if apply || input_changed {
-            self.engine
-                .send(Command::SetInput(Input::Sound(none_if_empty(
-                    &self.prefs.input,
-                ))));
+            let dev = none_if_empty(&self.prefs.input);
+            match &self.view.diversity {
+                // Live I/Q stays live I/Q, on the new device.
+                Some(d) if d.live => self.engine.send(Command::SetInput(Input::IqSound(dev))),
+                // I/Q recordings keep playing when the device did not change.
+                Some(_) if !input_changed => {}
+                _ => self.engine.send(Command::SetInput(Input::Sound(dev))),
+            }
         }
         if apply || output_changed {
             self.engine
@@ -1572,6 +1591,7 @@ fn main() -> eframe::Result {
         (None, 1.0, None, None, 10.0);
     // --iq: the files are I/Q recordings of one AM broadcast, combined.
     let (mut iq, mut files) = (false, Vec::new());
+    let mut iq_device: Option<String> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--speed" => speed = args.next().and_then(|v| v.parse().ok()).unwrap_or(1.0),
@@ -1586,6 +1606,8 @@ fn main() -> eframe::Result {
             "--prot" => tx_prot = args.next().and_then(|v| v.parse().ok()),
             "--hybrid-fetch" => hybrid_fetch = true,
             "--iq" => iq = true,
+            // Live I/Q from this stereo input device (also in unattended runs).
+            "--iq-device" => iq_device = args.next(),
             _ => {
                 files.push(PathBuf::from(&a));
                 file = Some(PathBuf::from(a));
@@ -1620,6 +1642,7 @@ fn main() -> eframe::Result {
             path: p.clone(),
             speed,
         },
+        None if iq_device.is_some() => Input::IqSound(iq_device.clone()),
         // Unattended runs without a file listen to nothing.
         None if unattended => Input::None,
         None => Input::Sound(none_if_empty(&prefs.input)),
@@ -1667,6 +1690,7 @@ fn main() -> eframe::Result {
                 view: View::default(),
                 prefs,
                 save_prefs: !unattended,
+                iq_real_time: iq && speed == 1.0,
                 queue: Vec::new(),
                 wf_tex: None,
                 wf_pixels: Vec::new(),

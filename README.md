@@ -46,8 +46,8 @@ with **EasyPal**, **EasyDRF** and **QSSTV**.
 |---|---|
 | ![Channel tab](docs/images/releases/v0.1.0/channel.png) | ![JPEG 2000 transcoder](docs/images/releases/v0.1.0/transcoder.png) |
 | Channel tab | Picture → JPEG 2000 transcoder |
-| ![Digital voice](docs/images/releases/v0.1.0/voice.png) | |
-| Receiving neural digital voice | |
+| ![Digital voice](docs/images/releases/v0.1.0/voice.png) | ![Diversity reception](docs/images/releases/v0.2.0/diversity.png) |
+| Receiving neural digital voice | Three I/Q recordings of one AM broadcast, six branches combined |
 
 ## Interoperability
 
@@ -150,7 +150,7 @@ dechamdrm rx --iq site1_iq.wav site2_iq.wav --out-dir received
 `--iq` is for I/Q recordings of an AM broadcast that has a HamDRM signal in its audio.
 The receiver combines the two sidebands, and all the recordings that you give. This
 helps much when the signal fades. In the window, use *Open I/Q…* in the receiver
-card. See *Diversity reception* in
+card for recordings, or *Live I/Q* for a stereo sound device. See *Diversity reception* in
 [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Licence and credits
