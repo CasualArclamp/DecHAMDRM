@@ -226,7 +226,7 @@ impl SuperTransmitter {
 
     /// Seconds of audio for one group.
     pub fn group_seconds(&self) -> Real {
-        self.enc.layout().frames as Real * 0.4
+        self.enc.layout().frames as Real * self.tx.config().msc.layout.mode.frame_seconds()
     }
 
     /// Set the output level and the audio frequency of carrier 0.
@@ -235,7 +235,8 @@ impl SuperTransmitter {
     }
 
     /// Modulate one group carrying `payload` ([`Self::group_bytes`] bytes; shorter is
-    /// zero padded). Appends 19 200 samples for each frame of the group to `out`.
+    /// zero padded). Appends the samples of each frame of the group to `out` (19 200
+    /// with a HamDRM guard interval).
     pub fn push_group(&mut self, payload: &[u8], out: &mut Vec<f32>) {
         let mut data = vec![0u8; self.group_bytes()];
         let n = payload.len().min(data.len());
@@ -245,5 +246,14 @@ impl SuperTransmitter {
         for frame in cells.chunks(self.tx.msc_cells()) {
             self.tx.push_cells(frame, ext, out);
         }
+    }
+
+    /// End a transmission: one more frame (pilots, FAC and cells without data). The
+    /// receiver needs the symbols after a frame to estimate the channel in it, so
+    /// without this frame the last group can lose its last frame.
+    pub fn push_tail(&mut self, out: &mut Vec<f32>) {
+        let cells = vec![Cplx::new(1.0, 0.0); self.tx.msc_cells()];
+        let ext = crate::fac::EXT_SUPER | self.enc.layout().mode as u8;
+        self.tx.push_cells(&cells, ext, out);
     }
 }

@@ -5,7 +5,7 @@
 //! runs the threshold sweep.
 
 use decdrm_core::channel::Rng;
-use hamdrm_core::params::{Bandwidth, Layout, Mode, SAMPLE_RATE};
+use hamdrm_core::params::{Bandwidth, Guard, Layout, Mode, SAMPLE_RATE};
 use hamdrm_core::rx::superrx::{SuperEvent, SuperReceiver};
 use hamdrm_core::rx::{ReceiverConfig, SNR_REF_BW_HZ};
 use hamdrm_core::tx::SuperTransmitter;
@@ -13,8 +13,23 @@ use hamdrm_core::tx::SuperTransmitter;
 /// Send a lead-in group and `groups` groups of `mode` with white noise; returns (blocks sent, blocks
 /// received right, groups reported).
 fn run(mode: usize, groups: usize, snr_db: Option<f64>, seed: u64) -> (usize, usize, usize) {
+    run_layout(
+        Layout::new(Mode::B, Bandwidth::Wide),
+        mode,
+        groups,
+        snr_db,
+        seed,
+    )
+}
+
+fn run_layout(
+    layout: Layout,
+    mode: usize,
+    groups: usize,
+    snr_db: Option<f64>,
+    seed: u64,
+) -> (usize, usize, usize) {
     let mut rng = Rng::new(seed);
-    let layout = Layout::new(Mode::B, Bandwidth::Wide);
     let mut tx = SuperTransmitter::new(layout, mode, "TEST1").unwrap();
     let mut audio: Vec<f32> = vec![0.0; SAMPLE_RATE as usize / 2];
     let mut sent = Vec::new();
@@ -28,6 +43,7 @@ fn run(mode: usize, groups: usize, snr_db: Option<f64>, seed: u64) -> (usize, us
         tx.push_group(&data, &mut audio);
         sent.extend(data.chunks(block).map(<[u8]>::to_vec));
     }
+    tx.push_tail(&mut audio);
     let signal = audio.len();
     audio.extend(std::iter::repeat_n(0.0, SAMPLE_RATE as usize * 2));
     if let Some(snr) = snr_db {
@@ -77,6 +93,13 @@ fn run(mode: usize, groups: usize, snr_db: Option<f64>, seed: u64) -> (usize, us
             }
         }
     }
+    if std::env::var_os("HAMDRM_TRACE").is_some() {
+        eprintln!(
+            "
+receiver mode at the end: {}",
+            rx.receiver().mode()
+        );
+    }
     (sent.len(), good, reported)
 }
 
@@ -95,6 +118,25 @@ fn qpsk_half_rate_in_noise() {
     assert_eq!(good, sent);
 }
 
+/// Each robustness mode with each guard interval: the receiver finds the guard
+/// itself, and a shorter guard gives a shorter group.
+#[test]
+fn guard_options_clean_loopback() {
+    for m in Mode::all_guards() {
+        let layout = Layout::new(m, Bandwidth::Wide);
+        let (sent, good, reported) = run_layout(layout, 4, 3, None, 3);
+        assert_eq!(good, sent, "{m}: {reported} groups reported");
+    }
+}
+
+#[test]
+fn short_guard_in_noise() {
+    // Mode 3 (QPSK 1/2) at 8 dB in 2.5 kHz with the guard 1/16.
+    let m = Mode::B.with_guard(Guard::Sixteenth).unwrap();
+    let (sent, good, _) = run_layout(Layout::new(m, Bandwidth::Wide), 3, 4, Some(8.0), 2);
+    assert_eq!(good, sent);
+}
+
 /// One run for a look at the events: `SUPER_MODE=0 SUPER_SNR=-1 HAMDRM_TRACE=1`.
 #[test]
 #[ignore]
@@ -105,12 +147,16 @@ fn trace_one() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(d)
     };
-    let (sent, good, reported) = run(
+    // `SUPER_GUARD` is an index in `Mode::all_guards()`; 1 is the HamDRM mode B.
+    let m = Mode::all_guards()[get("SUPER_GUARD", 1.0) as usize];
+    let (sent, good, reported) = run_layout(
+        Layout::new(m, Bandwidth::Wide),
         get("SUPER_MODE", 0.0) as usize,
         6,
         Some(get("SUPER_SNR", 0.0)),
         7,
     );
+    eprintln!("{m}");
     eprintln!(
         "
 {good} of {sent} blocks, {reported} groups"

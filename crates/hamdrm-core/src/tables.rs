@@ -4,7 +4,7 @@
 //! Volker Fischer, GPL-2+): `common/tables/TableCarrier.h`, `TableCarMap.h`,
 //! `TableMLC.h`. See `docs/spec/phy.md` §2–§5 for where each differs from DRM30.
 
-use crate::params::{Bandwidth, Mode};
+use crate::params::{Bandwidth, BaseMode, Mode};
 
 /// FAC cells per frame (EasyDRF `TableCarrier.h:7`).
 pub const NUM_FAC_CELLS: usize = 45;
@@ -157,28 +157,28 @@ const FAC_E: [(u8, u8); NUM_FAC_CELLS] = [
 ];
 
 pub fn fac_positions(mode: Mode) -> &'static [(u8, u8)] {
-    match mode {
-        Mode::A => &FAC_A,
-        Mode::B => &FAC_B,
-        Mode::E => &FAC_E,
+    match mode.base() {
+        BaseMode::A => &FAC_A,
+        BaseMode::B => &FAC_B,
+        BaseMode::E => &FAC_E,
     }
 }
 
 /// Frequency pilots {carrier, phase/1024}, every symbol (`TableCarrier.h:68-84`).
 /// At 375, 1125 and 1500 Hz above DC in every mode.
 pub fn freq_pilots(mode: Mode) -> &'static [(u8, u16)] {
-    match mode {
-        Mode::A => &[(9, 205), (27, 836), (36, 215)],
-        Mode::B => &[(8, 331), (24, 651), (32, 555)],
-        Mode::E => &[(5, 788), (15, 1014), (20, 332)],
+    match mode.base() {
+        BaseMode::A => &[(9, 205), (27, 836), (36, 215)],
+        BaseMode::B => &[(8, 331), (24, 651), (32, 555)],
+        BaseMode::E => &[(5, 788), (15, 1014), (20, 332)],
     }
 }
 
 /// Time (sync) pilots {carrier, phase/1024} in symbol 0 of every frame
 /// (`TableCarMap.h:40-90`).
 pub fn time_pilots(mode: Mode) -> &'static [(u8, u16)] {
-    match mode {
-        Mode::A => &[
+    match mode.base() {
+        BaseMode::A => &[
             (6, 973),
             (7, 205),
             (11, 717),
@@ -196,7 +196,7 @@ pub fn time_pilots(mode: Mode) -> &'static [(u8, u16)] {
             (45, 836),
             (46, 1008),
         ],
-        Mode::B => &[
+        BaseMode::B => &[
             (6, 304),
             (10, 331),
             (11, 108),
@@ -213,7 +213,7 @@ pub fn time_pilots(mode: Mode) -> &'static [(u8, u16)] {
             (41, 460),
             (44, 944),
         ],
-        Mode::E => &[
+        BaseMode::E => &[
             (7, 432),
             (8, 331),
             (13, 108),
@@ -241,8 +241,8 @@ pub struct ScatteredPilots {
 }
 
 pub fn scattered_pilots(mode: Mode) -> ScatteredPilots {
-    match mode {
-        Mode::A => ScatteredPilots {
+    match mode.base() {
+        BaseMode::A => ScatteredPilots {
             freq_int: 4,
             time_int: 5,
             k0: 2,
@@ -255,7 +255,7 @@ pub fn scattered_pilots(mode: Mode) -> ScatteredPilots {
             wz_cols: 3,
             q: 36,
         },
-        Mode::B => ScatteredPilots {
+        BaseMode::B => ScatteredPilots {
             freq_int: 2,
             time_int: 3,
             k0: 1,
@@ -266,7 +266,7 @@ pub fn scattered_pilots(mode: Mode) -> ScatteredPilots {
             wz_cols: 5,
             q: 12,
         },
-        Mode::E => ScatteredPilots {
+        BaseMode::E => ScatteredPilots {
             freq_int: 1,
             time_int: 4,
             k0: 1,
@@ -288,13 +288,13 @@ pub fn scattered_pilots(mode: Mode) -> ScatteredPilots {
 /// three carriers are boosted there; that is what EasyDRF and QSSTV transmit
 /// (phy.md §9 item 1).
 pub fn boosted_pilots(mode: Mode, bw: Bandwidth) -> [i32; 4] {
-    match (mode, bw) {
-        (Mode::A, Bandwidth::Narrow) => [2, 4, 50, 54],
-        (Mode::A, Bandwidth::Wide) => [2, 6, 54, 58],
-        (Mode::B, Bandwidth::Narrow) => [1, 3, 43, 45],
-        (Mode::B, Bandwidth::Wide) => [1, 3, 49, 51],
-        (Mode::E, Bandwidth::Narrow) => [1, 29, 0, 0],
-        (Mode::E, Bandwidth::Wide) => [1, 31, 0, 0],
+    match (mode.base(), bw) {
+        (BaseMode::A, Bandwidth::Narrow) => [2, 4, 50, 54],
+        (BaseMode::A, Bandwidth::Wide) => [2, 6, 54, 58],
+        (BaseMode::B, Bandwidth::Narrow) => [1, 3, 43, 45],
+        (BaseMode::B, Bandwidth::Wide) => [1, 3, 49, 51],
+        (BaseMode::E, Bandwidth::Narrow) => [1, 29, 0, 0],
+        (BaseMode::E, Bandwidth::Wide) => [1, 31, 0, 0],
     }
 }
 

@@ -304,7 +304,9 @@ mod tests {
     #[test]
     fn msc_bit_counts_and_roundtrip() {
         use Bandwidth::*;
-        use Mode::*;
+        const A: Mode = Mode::A;
+        const B: Mode = Mode::B;
+        const E: Mode = Mode::E;
         let table: [(Mode, Bandwidth, [usize; 5]); 6] = [
             (A, Narrow, [768, 1281, 1601, 1921, 2305]),
             (A, Wide, [837, 1395, 1745, 2094, 2511]),

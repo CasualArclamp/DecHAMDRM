@@ -11,8 +11,6 @@ use crate::Real;
 use crate::fac::super_mode;
 use hamdrm_super::{Cell, GroupDecoder, GroupResult};
 
-/// Seconds in a transmission frame.
-const FRAME_S: Real = 0.4;
 /// Frames without a good FAC and without a group header before the receiver starts
 /// its search again: more than two of the longest groups.
 const LOST_AFTER_FRAMES: usize = 45;
@@ -41,6 +39,7 @@ impl SuperReceiver {
         let cfg = ReceiverConfig {
             frame_cells: true,
             pilot_lock: true,
+            search_guards: true,
             ..base.clone()
         };
         Self {
@@ -120,7 +119,8 @@ impl SuperReceiver {
         // Frames that the receiver did not give (a resynchronisation) are lost
         // frames, so the group count stays right.
         if let Some(last) = self.last_time {
-            let gap = ((f.time_s - last) / FRAME_S).round() as i64 - 1;
+            let frame_s = self.rx.mode().frame_seconds();
+            let gap = ((f.time_s - last) / frame_s).round() as i64 - 1;
             if (1..=40).contains(&gap) {
                 for _ in 0..gap {
                     out.extend(g.push(None));

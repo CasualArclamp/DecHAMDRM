@@ -233,12 +233,11 @@ impl FrameSync {
                 if self.have_old {
                     est += prods[i];
                 }
-                // Mode E: the first two pilots alternate in sign every symbol.
-                self.old_pil[i] = if self.mode == Mode::E && i < 2 {
-                    -cur
-                } else {
-                    cur
-                };
+                // The pilot of the next symbol is k·Tg/Tu turns later (a whole
+                // number in modes A and B; in mode E the first two pilots alternate
+                // in sign).
+                let turns = k * self.mode.guard_len() as Real / self.n as Real;
+                self.old_pil[i] = cur * Cplx::from_polar(1.0, 2.0 * PI * turns.fract());
             }
             if self.have_old {
                 iir1_c(&mut self.freq_vec, est, self.lambda);

@@ -12,7 +12,7 @@ pub mod time_wiener;
 pub mod track;
 
 use crate::cellmap::{CellMap, DATA_CELL_POWER};
-use crate::params::{Mode, SAMPLE_RATE};
+use crate::params::{BaseMode, Mode, SAMPLE_RATE};
 use crate::{Cplx, Real};
 use decdrm_core::dsp::{iir1, iir1_lambda, levinson, sinc};
 use decdrm_core::fec::qam::{EqCell, Mapping};
@@ -36,9 +36,9 @@ pub const SNR_REF_BW_HZ: Real = 2500.0;
 /// Frequency Wiener filter length in pilots. Mode E (pilot spacing x = 1, Tg/Tu = 1/2)
 /// has the same normalised pilot spacing x·Tg/Tu as B (2 · 1/4), so it gets B's length.
 fn freq_wiener_len(mode: Mode) -> usize {
-    match mode {
-        Mode::A => 6,
-        Mode::B | Mode::E => 11,
+    match mode.base() {
+        BaseMode::A => 6,
+        BaseMode::B | BaseMode::E => 11,
     }
 }
 

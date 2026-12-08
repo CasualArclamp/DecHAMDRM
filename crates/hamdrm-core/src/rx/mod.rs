@@ -122,6 +122,9 @@ pub struct ReceiverConfig {
     /// the SuperHAMDRM modes, which work below the FAC threshold; their receiver
     /// restarts this one when no group header is found ([`superrx`]).
     pub pilot_lock: bool,
+    /// Search for each mode with all guard intervals, not only the HamDRM ones (the
+    /// SuperHAMDRM modes can use a shorter guard).
+    pub search_guards: bool,
 }
 
 impl Default for ReceiverConfig {
@@ -136,6 +139,7 @@ impl Default for ReceiverConfig {
             iq: None,
             frame_cells: false,
             pilot_lock: false,
+            search_guards: false,
         }
     }
 }
@@ -395,7 +399,13 @@ impl Receiver {
             track_hz: 0.0,
             nco_phase: 0.0,
             mixed: Vec::new(),
-            timesync: TimeSync::new(mode),
+            timesync: {
+                let mut t = TimeSync::new(mode);
+                if cfg.search_guards {
+                    t.search_guards(true);
+                }
+                t
+            },
             chain: None,
             mode,
             state: RxState::Acquisition,
@@ -460,6 +470,11 @@ impl Receiver {
             .as_ref()
             .map(|c| c.msc_constellation())
             .unwrap_or_default()
+    }
+
+    /// The robustness mode (with its guard interval) that the receiver uses now.
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     /// Latest robustness-mode detection scores (A, B, E), for diagnostics.

@@ -393,9 +393,9 @@ This replaces the plan in *Better-FEC modes* above.
    (`ReceiverConfig::pilot_lock`) is done and takes the chain to -2.5 dB. Open below
    -3 dB: the robustness mode detection picks a wrong mode, the time-pilot monitor
    gives false alarms, and the frequency search finds nothing at -5 dB.
-4. [ ] Guard interval options (1/4, 1/8, 1/16, 1/32 of the useful symbol) with
-   detection in the receiver. Only the HamDRM guard interval lets EasyPal and EasyDRF
-   read the FAC.
+4. [x] Guard interval options (1/4, 1/8, 1/16, 1/32 of the useful symbol) with
+   detection in the receiver (see *Guard interval options*). Only the HamDRM guard
+   interval lets EasyPal and EasyDRF read the FAC.
 5. [ ] Transmitter and receiver in `hamdrm-core`; loopback on the Watterson simulator.
 6. [ ] Iterative channel estimation: decoded blocks become pilots, the block decodes
    again. Only for blocks that fail the first pass.
@@ -526,6 +526,72 @@ synchronisation found its time pilots. `SuperReceiver` restarts the receiver whe
 45 frames pass with no good FAC and no group header. A first FAC that names another
 bandwidth needs a second one, because one noise block in 256 passes the CRC. At
 -1 dB the receiver now decodes all blocks with no good FAC at all.
+
+### Guard interval options (step 4)
+
+A robustness mode is now a numerology (A, B or E: the useful symbol and the carrier
+spacing) with a guard interval: `Mode { base, guard }` in `params.rs`. `Mode::A`,
+`Mode::B` and `Mode::E` are the HamDRM modes. `Mode::with_guard` gives the other
+ones; `Mode::all_guards()` lists all 11.
+
+| Numerology | Guard, samples at 48 kHz | Guard, ms | Frame, ms | Data rate |
+|---|---|---|---|---|
+| A | 128 (HamDRM, 1/9) | 2.7 | 400 | 1.00 |
+| A | 288 (1/4) | 6.0 | 450 | 0.89 |
+| A | 72 (1/16) | 1.5 | 382.5 | 1.05 |
+| B | 256 (HamDRM, 1/4) | 5.3 | 400 | 1.00 |
+| B | 128 (1/8) | 2.7 | 360 | 1.11 |
+| B | 64 (1/16) | 1.3 | 340 | 1.18 |
+| B | 32 (1/32) | 0.7 | 330 | 1.21 |
+| E | 320 (HamDRM, 1/2) | 6.7 | 400 | 1.00 |
+| E | 160 (1/4) | 3.3 | 333.3 | 1.20 |
+| E | 80 (1/8) | 1.7 | 300 | 1.33 |
+| E | 40 (1/16) | 0.8 | 283.3 | 1.41 |
+
+The rules:
+
+- The cell map (pilots, FAC cells, MSC cells) is that of the numerology. It does not
+  change with the guard. A frame keeps its 15 or 20 symbols, so a shorter guard gives
+  a shorter frame. Use `Mode::frame_samples()`, not `SAMPLES_PER_FRAME`, for a
+  SuperHAMDRM signal.
+- A guard must be a multiple of 8 samples: the time synchronisation works on a grid
+  of 8 samples. Thus mode A has no 1/32 and mode E has no 1/32.
+- A guard within 25 % of the HamDRM one is not available (mode A: 1/8 against 1/9).
+  It gains nothing, and the receiver cannot tell 1296 samples from 1280.
+- The three frequency pilots stay continuous tones. The phase of carrier k moves on
+  by k·Tg/Tu turns in each symbol (`cellmap.rs`). For the HamDRM guards this rule
+  gives the known tables (a whole number in A and B, the sign change in E). Where
+  the turns of a whole frame are not a whole number, the tone has one phase step at
+  each frame start. The frequency tracking (`framesync.rs`) uses the same rule.
+- Only the HamDRM guard lets EasyPal and EasyDRF find the signal and read the FAC.
+
+**Detection.** `ReceiverConfig::search_guards` (set by `SuperReceiver`) makes the
+mode search try all 11 modes. The HamDRM search (the symbol-rate line of the guard
+correlation) is too weak for a short guard: the correlation is a narrow pulse in each
+symbol, and most of its energy is in the harmonics. The guard search adds the complex
+correlation coefficients by their position in the symbol of each candidate
+(`TimeSync::fold_scores`), over a window of up to 96 symbols. At the guard of the
+right candidate all coefficients have the same phase and add up. The mean is taken
+away, because a signal with the same useful symbol and another guard gives an equal
+level at all positions. The best score must be 3 times the second best. The HamDRM
+receiver does not use this search, so its behaviour is the same as before.
+
+**Results** (white noise, SNR in 2.5 kHz, mode B, 2.5 kHz layout):
+
+- All 11 modes decode in the clean loopback (`guard_options_clean_loopback`).
+- HamDRM guard and guard 1/8: the thresholds are those of the table above (mode 0 at
+  -2.5 dB, mode 1 at -1.5 dB).
+- Guard 1/16: the lock comes from about 0 dB (mode 1 loses the first group at 0 dB).
+- Guard 1/32: the lock comes from about 6 dB.
+
+A short guard is thus for the fast modes on a path with a short delay spread. For the
+low-SNR modes the HamDRM guard or 1/8 is the right one. Not done: a receiver setting
+that names the guard (then the lock does not need the search), and tests with
+multipath longer than the guard.
+
+`SuperTransmitter::push_tail` sends one more frame at the end of a transmission. The
+channel estimation of a frame needs the symbols after it; without the tail the last
+group can lose its last frame.
 
 ## Open items
 
