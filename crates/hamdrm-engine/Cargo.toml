@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 hamdrm-core.workspace = true
+decdrm-core.workspace = true
 hamdrm-data.workspace = true
 hamdrm-voice.workspace = true
 hamdrm-neural = { workspace = true, optional = true }

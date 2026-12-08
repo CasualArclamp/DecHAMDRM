@@ -291,6 +291,14 @@ impl App {
         }
     }
 
+    /// Receive these I/Q recordings from their start, as fast as they decode.
+    fn open_iq(&mut self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            self.engine
+                .send(Command::SetInput(Input::Iq { paths, speed: 0.0 }));
+        }
+    }
+
     // ---------------------------------------------------------------- receiver
     fn receiver(&mut self, ui: &mut Ui) {
         let st = self.view.status.clone();
@@ -304,6 +312,37 @@ impl App {
                 heard: st.label.as_deref(),
             },
         );
+        let wav = || rfd::FileDialog::new().add_filter("WAV recordings", &["wav"]);
+        match rxcard::diversity(ui, self.view.diversity.as_ref()) {
+            Some(rxcard::DiversityAction::OpenIq) => {
+                if let Some(paths) = wav().pick_files() {
+                    self.open_iq(paths);
+                }
+            }
+            Some(rxcard::DiversityAction::AddRecording) => {
+                if let Some(more) = wav().pick_files() {
+                    let mut paths = self
+                        .view
+                        .diversity
+                        .as_ref()
+                        .map(|d| d.paths.clone())
+                        .unwrap_or_default();
+                    for p in more {
+                        if !paths.contains(&p) {
+                            paths.push(p);
+                        }
+                    }
+                    self.open_iq(paths);
+                }
+            }
+            Some(rxcard::DiversityAction::SoundCard) => {
+                self.engine
+                    .send(Command::SetInput(Input::Sound(none_if_empty(
+                        &self.prefs.input,
+                    ))));
+            }
+            None => {}
+        }
         ui.add_space(6.0);
         self.constellations(ui);
         if let Some(v) = &self.view.voice {
@@ -1531,6 +1570,8 @@ fn main() -> eframe::Result {
     let mut hybrid_fetch = false;
     let (mut file, mut speed, mut out_dir, mut shot_path, mut after) =
         (None, 1.0, None, None, 10.0);
+    // --iq: the files are I/Q recordings of one AM broadcast, combined.
+    let (mut iq, mut files) = (false, Vec::new());
     while let Some(a) = args.next() {
         match a.as_str() {
             "--speed" => speed = args.next().and_then(|v| v.parse().ok()).unwrap_or(1.0),
@@ -1544,7 +1585,11 @@ fn main() -> eframe::Result {
             "--qam" => tx_qam = args.next(),
             "--prot" => tx_prot = args.next().and_then(|v| v.parse().ok()),
             "--hybrid-fetch" => hybrid_fetch = true,
-            _ => file = Some(PathBuf::from(a)),
+            "--iq" => iq = true,
+            _ => {
+                files.push(PathBuf::from(&a));
+                file = Some(PathBuf::from(a));
+            }
         }
     }
     let unattended = shot_path.is_some() || out_dir.is_some();
@@ -1567,6 +1612,10 @@ fn main() -> eframe::Result {
         prefs.protection = p.min(1);
     }
     let input = match &file {
+        Some(_) if iq => Input::Iq {
+            paths: files,
+            speed,
+        },
         Some(p) => Input::File {
             path: p.clone(),
             speed,

@@ -13,7 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 hamdrm-core.workspace = true
-decdrm-core.workspace = true
 hamdrm-data.workspace = true
 hamdrm-engine.workspace = true
 hamdrm-voice.workspace = true

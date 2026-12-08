@@ -33,7 +33,7 @@
 //! number of branches, FAC combining and time pairing added.
 
 use super::mscdec::MscDecoder;
-use super::{FrameCells, MscFrame, Receiver, ReceiverConfig, ReceiverEvent, Sideband};
+use super::{FrameCells, MscFrame, Receiver, ReceiverConfig, ReceiverEvent, RxStatus, Sideband};
 use crate::fac::{Fac, LabelAssembler};
 use crate::mlc::{MlcDecoder, MlcParams};
 use crate::params::{Mode, MscConfig, SAMPLE_RATE, SAMPLES_PER_FRAME};
@@ -778,5 +778,35 @@ impl DiversityReceiver {
     /// The combined MSC cells of the last frame (the constellation).
     pub fn last_cells(&self) -> &[Cplx] {
         self.comb.last_cells()
+    }
+
+    /// The branch with the largest share of the last frame (branch 0 before the
+    /// first frame): the one whose synchronisation figures and plots to show.
+    pub fn best_branch(&self) -> usize {
+        let shares = &self.comb.stats().shares;
+        (0..shares.len())
+            .max_by(|&a, &b| shares[a].total_cmp(&shares[b]))
+            .filter(|&b| shares[b] > 0.0)
+            .unwrap_or(0)
+    }
+
+    /// One status for displays: the best branch's synchronisation and channel
+    /// figures with the combination's FAC counts, MSC configuration, frame count
+    /// and station label.
+    pub fn status(&self) -> RxStatus {
+        let mut st = self.branches[self.best_branch()].status().clone();
+        let stats = self.comb.stats();
+        st.fac_ok = stats.fac_ok;
+        st.fac_bad = stats.fac_bad;
+        st.msc_ok = stats.frames_by_branches.iter().skip(1).sum();
+        st.msc_doubtful = 0;
+        if let Some(c) = self.comb.config() {
+            st.msc = Some(c);
+            st.bandwidth = Some(c.layout.bandwidth);
+        }
+        if let Some(l) = self.comb.labels.label() {
+            st.label = Some(l);
+        }
+        st
     }
 }

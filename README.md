@@ -149,7 +149,8 @@ dechamdrm rx --iq site1_iq.wav site2_iq.wav --out-dir received
 
 `--iq` is for I/Q recordings of an AM broadcast that has a HamDRM signal in its audio.
 The receiver combines the two sidebands, and all the recordings that you give. This
-helps much when the signal fades. See *Diversity reception* in
+helps much when the signal fades. In the window, use *Open I/Q…* in the receiver
+card. See *Diversity reception* in
 [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Licence and credits

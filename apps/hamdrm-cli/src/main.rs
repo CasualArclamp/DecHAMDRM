@@ -222,44 +222,7 @@ fn tx(a: TxArgs) -> Result<()> {
 
 /// A recording as interleaved samples at 48 kHz, and its channel count.
 fn read_recording(path: &std::path::Path) -> Result<(Vec<f32>, usize)> {
-    let mut r =
-        hound::WavReader::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let spec = r.spec();
-    let ch = usize::from(spec.channels).max(1);
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => r.samples::<f32>().collect::<Result<_, _>>()?,
-        hound::SampleFormat::Int => {
-            let scale = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
-            r.samples::<i32>()
-                .map(|s| s.map(|v| v as f32 * scale))
-                .collect::<Result<_, _>>()?
-        }
-    };
-    if spec.sample_rate == SAMPLE_RATE {
-        return Ok((samples, ch));
-    }
-    // To 48 kHz with DecDRM's polyphase resampler, channel by channel.
-    use decdrm_core::Cplx;
-    let frames = samples.len() / ch;
-    let ratio = f64::from(SAMPLE_RATE) / f64::from(spec.sample_rate);
-    let mut chans: Vec<Vec<Cplx>> = Vec::new();
-    for c in 0..ch {
-        let x: Vec<Cplx> = (0..frames)
-            .map(|i| Cplx::new(f64::from(samples[i * ch + c]), 0.0))
-            .collect();
-        let mut res = decdrm_core::dsp::resampler::FracResampler::new();
-        let mut y = Vec::new();
-        res.process(&x, ratio, &mut y);
-        chans.push(y);
-    }
-    let n = chans.iter().map(|c| c.len()).min().unwrap_or(0);
-    let mut out = Vec::with_capacity(n * ch);
-    for i in 0..n {
-        for c in &chans {
-            out.push(c[i].re as f32);
-        }
-    }
-    Ok((out, ch))
+    hamdrm_engine::read_recording(path).map_err(anyhow::Error::msg)
 }
 
 /// One receiver, or several branches combined.

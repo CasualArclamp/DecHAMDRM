@@ -305,7 +305,15 @@ Command line: `dechamdrm rx --iq A.wav [B.wav …]`, `--sideband upper|lower|bot
 
 Limits: each branch synchronises alone, so at very low SNR the branches lose
 synchronisation before the combined cells stop decoding. The AM carrier must be
-within about 100 Hz of 0 Hz. The window (engine) has no I/Q input yet.
+within about 100 Hz of 0 Hz.
+
+The window (Rory chose mockup 4 of 5, 2026-12-08): the receiver card has a
+diversity part. *Open I/Q…* picks recordings (`Input::Iq`), *Add recording…* adds
+one, *Sound card* goes back. Each branch has a row with its SNR and its share of
+the combining weight. The card shows the best branch's synchronisation figures and
+the constellation of the combined cells. Unattended:
+`dechamdrm-gui --iq A.wav B.wav --speed 4 --screenshot X.png --after 14`.
+The window has no live I/Q input (a stereo sound device) yet.
 
 ## Open items
 
@@ -314,5 +322,5 @@ within about 100 Hz of 0 Hz. The window (engine) has no I/Q input yet.
 - A BSR request that is repeated on air is reported once per copy.
 - Receiver status after the signal ends keeps the last figures (MER from noise-only
   symbols); show "signal lost" instead.
-- Diversity: I/Q input and combining in the window; one common synchronisation for
-  all branches; automatic search for the AM carrier.
+- Diversity: live I/Q input (stereo sound device) in the window; one common
+  synchronisation for all branches; automatic search for the AM carrier.
