@@ -1413,6 +1413,7 @@ dependencies = [
 name = "hamdrm-engine"
 version = "0.1.3"
 dependencies = [
+ "decdrm-core",
  "decdsss-audio",
  "decdsss-rig",
  "hamdrm-core",

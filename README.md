@@ -141,7 +141,17 @@ dechamdrm rx recording.wav --out-dir received
 dechamdrm voice speech.wav --out tx.wav --codec lpc10
 ```
 
-WAV files are 48 kHz mono.
+```bash
+dechamdrm rx --iq site1_iq.wav site2_iq.wav --out-dir received
+```
+
+`tx` and `voice` write 48 kHz mono WAV files. `rx` reads WAV files of any sample rate.
+
+`--iq` is for I/Q recordings of an AM broadcast that has a HamDRM signal in its audio.
+The receiver combines the two sidebands, and all the recordings that you give. This
+helps much when the signal fades. In the window, use *Open I/Q…* in the receiver
+card. See *Diversity reception* in
+[docs/DESIGN.md](docs/DESIGN.md).
 
 ## Licence and credits
 

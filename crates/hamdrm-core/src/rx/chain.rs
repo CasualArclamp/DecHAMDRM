@@ -58,8 +58,14 @@ pub const CHAN_ROWS: usize = 64;
 pub(super) struct FrameEnd {
     /// Its FAC, `None` when the CRC failed.
     pub fac: Option<Fac>,
+    /// The FAC's equalised cells.
+    pub fac_cells: Vec<EqCell>,
     /// Its MSC cells, when collected from symbol 0 on.
     pub msc: Option<Vec<EqCell>>,
+    /// The channel estimate at each MSC cell (same order).
+    pub msc_chan: Vec<Cplx>,
+    /// The carrier index of each MSC cell.
+    pub msc_carrier: Vec<u16>,
     /// Frames were lost (or the alignment changed) before this one.
     pub gap: bool,
 }
@@ -89,6 +95,8 @@ pub(super) struct SymbolChain {
     last_fac_symbol: usize,
     fac_dec: MlcDecoder,
     msc_cells: Vec<EqCell>,
+    msc_chan: Vec<Cplx>,
+    msc_carrier: Vec<u16>,
     /// Collecting a frame's MSC cells that started at its symbol 0.
     msc_collecting: bool,
     msc_gap: bool,
@@ -121,6 +129,8 @@ impl SymbolChain {
             last_fac_symbol,
             fac_dec,
             msc_cells: Vec::new(),
+            msc_chan: Vec::new(),
+            msc_carrier: Vec::new(),
             msc_collecting: false,
             msc_gap: true,
             tracking: false,
@@ -266,7 +276,7 @@ impl SymbolChain {
 
         let Some(eq) = eq else { return out };
         self.capture(&eq.cells, eq.symbol, &eq.chan);
-        out.frame_end = self.demap(&eq.cells, eq.symbol);
+        out.frame_end = self.demap(&eq.cells, eq.symbol, &eq.chan);
         out
     }
 
@@ -337,11 +347,13 @@ impl SymbolChain {
 
     /// Gather FAC and MSC cells of frame symbol `s`; at the frame's last symbol
     /// decode the FAC and hand the frame out.
-    fn demap(&mut self, cells: &[EqCell], s: usize) -> Option<FrameEnd> {
+    fn demap(&mut self, cells: &[EqCell], s: usize, chan: &[Cplx]) -> Option<FrameEnd> {
         let map = Arc::clone(&self.map);
         if s == 0 {
             self.fac_cells.clear();
             self.msc_cells.clear();
+            self.msc_chan.clear();
+            self.msc_carrier.clear();
             self.msc_collecting = true;
         }
         for &c in map.fac_carriers(s) {
@@ -350,6 +362,9 @@ impl SymbolChain {
         if self.msc_collecting {
             for &c in map.msc_carriers(s) {
                 self.msc_cells.push(cells[c as usize]);
+                self.msc_carrier.push(c);
+                self.msc_chan
+                    .push(chan.get(c as usize).copied().unwrap_or_default());
             }
         }
         if s != map.symbols_per_frame - 1 {
@@ -367,6 +382,7 @@ impl SymbolChain {
         let mut bits = Vec::new();
         self.fac_dec.decode(&self.fac_cells, &mut bits);
         let fac = Fac::decode(&bits);
+        let fac_cells = self.fac_cells.clone();
         self.fac_cells.clear();
         let msc = (self.msc_collecting && self.msc_cells.len() == map.msc_cells_per_frame)
             .then(|| std::mem::take(&mut self.msc_cells));
@@ -377,7 +393,14 @@ impl SymbolChain {
             true
         };
         self.msc_collecting = false;
-        Some(FrameEnd { fac, msc, gap })
+        Some(FrameEnd {
+            fac,
+            fac_cells,
+            msc,
+            msc_chan: std::mem::take(&mut self.msc_chan),
+            msc_carrier: std::mem::take(&mut self.msc_carrier),
+            gap,
+        })
     }
 }
 

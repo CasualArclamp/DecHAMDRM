@@ -21,6 +21,7 @@
 
 mod chain;
 pub mod chanest;
+pub mod diversity;
 pub mod framesync;
 pub mod freqacq;
 pub mod input;
@@ -32,7 +33,7 @@ pub use chain::{CHAN_ROWS, ChainVisuals};
 pub use chanest::{PdsAxis, SNR_REF_BW_HZ};
 pub use framesync::FrameSyncState;
 pub use freqacq::SearchWindow;
-pub use input::RealChannel;
+pub use input::{RealChannel, Sideband};
 
 use crate::fac::{Fac, LabelAssembler};
 use crate::params::{Bandwidth, Layout, Mode, MscConfig, SAMPLE_RATE};
@@ -108,6 +109,13 @@ pub struct ReceiverConfig {
     pub msc_iterations: usize,
     /// Soft metric of the FAC and MSC decoders.
     pub metric: MetricKind,
+    /// The input is complex baseband (I on channel 0, Q on channel 1) of an AM or
+    /// DSB transmission with its carrier near 0 Hz, and this receiver takes the
+    /// named sideband. `None`: real audio.
+    pub iq: Option<Sideband>,
+    /// A diversity branch ([`diversity`]): every frame's equalised cells go out as
+    /// [`ReceiverEvent::Cells`] and the MSC is not decoded here.
+    pub frame_cells: bool,
 }
 
 impl Default for ReceiverConfig {
@@ -119,6 +127,8 @@ impl Default for ReceiverConfig {
             dc_search: SearchWindow::default(),
             msc_iterations: 2,
             metric: MSC_METRIC,
+            iq: None,
+            frame_cells: false,
         }
     }
 }
@@ -193,6 +203,27 @@ pub struct MscFrame {
     pub cell_error_rate: Real,
 }
 
+/// One transmission frame's equalised cells from a diversity branch.
+#[derive(Debug, Clone)]
+pub struct FrameCells {
+    /// Input time of the frame's last symbol, seconds since the receiver started
+    /// (from the sample position, so frames of two receivers on one input pair up).
+    pub time_s: Real,
+    pub mode: Mode,
+    pub bandwidth: Bandwidth,
+    /// The 45 FAC cells.
+    pub fac_cells: Vec<EqCell>,
+    /// The branch's own FAC, `None` when its CRC failed.
+    pub fac: Option<Fac>,
+    /// The MSC cells of the frame, when collected from its first symbol on.
+    pub msc: Option<Vec<EqCell>>,
+    /// The channel estimate at each MSC cell (same order): cell × this = what was
+    /// received.
+    pub msc_chan: Vec<Cplx>,
+    /// The carrier index of each MSC cell (same order).
+    pub msc_carrier: Vec<u16>,
+}
+
 /// Something the receiver produced.
 #[derive(Debug, Clone)]
 pub enum ReceiverEvent {
@@ -211,6 +242,8 @@ pub enum ReceiverEvent {
     Configured(MscConfig),
     /// One decoded MSC frame.
     Msc(MscFrame),
+    /// A frame's equalised cells (only with [`ReceiverConfig::frame_cells`]).
+    Cells(FrameCells),
     /// Synchronisation was lost; acquisition restarted.
     Restarted,
     /// The symbol timing jumped; timing and frame sync are re-acquired, keeping the
@@ -330,6 +363,10 @@ pub struct Receiver {
     pending_frame: Option<(Vec<EqCell>, bool)>,
     labels: LabelAssembler,
     spectrum: InputSpectrum,
+    /// Input frames pushed so far.
+    samples_in: i64,
+    /// Input sample index of the time-sync stage's sample 0.
+    bb_to_input: i64,
     status: RxStatus,
     events: Vec<ReceiverEvent>,
 }
@@ -338,7 +375,7 @@ impl Receiver {
     pub fn new(cfg: ReceiverConfig) -> Self {
         let mode = Mode::B;
         Self {
-            input: InputConverter::new(cfg.channel, cfg.channels, cfg.flip),
+            input: InputConverter::new(cfg.channel, cfg.channels, cfg.flip, cfg.iq),
             conv: Vec::new(),
             resampler: FracResampler::new(),
             sro_hz: 0.0,
@@ -370,6 +407,8 @@ impl Receiver {
             pending_frame: None,
             labels: LabelAssembler::default(),
             spectrum: InputSpectrum::new(),
+            samples_in: 0,
+            bb_to_input: 0,
             status: RxStatus::default(),
             events: Vec::new(),
             cfg,
@@ -482,6 +521,7 @@ impl Receiver {
     fn push_chunk(&mut self, chunk: &[f32]) {
         self.conv.clear();
         self.input.process(chunk, &mut self.conv);
+        self.samples_in += (chunk.len() / self.cfg.channels.max(1)) as i64;
         self.spectrum.push(&self.conv);
         self.res.clear();
         let fs = Real::from(SAMPLE_RATE);
@@ -533,8 +573,13 @@ impl Receiver {
 
     /// Mix the DC carrier to 0 Hz and run time sync and the symbol chain.
     fn feed_baseband(&mut self, samples: &[Cplx]) {
+        // `samples` end at the input position `samples_in` (the resampler's ratio is
+        // within 0.2 % of one, and its delay is the same for every receiver).
+        let mut at = self.samples_in - samples.len() as i64;
         // Process in pieces so frequency corrections take effect quickly.
         for piece in samples.chunks(256) {
+            self.bb_to_input = at - self.timesync.input_position();
+            at += piece.len() as i64;
             self.mixed.clear();
             let w = 2.0 * PI * (self.dc_hz + self.track_hz) / Real::from(SAMPLE_RATE);
             for &s in piece {
@@ -655,7 +700,8 @@ impl Receiver {
             self.set_sro(self.sro_hz + sro_delta);
         }
         if let Some(fe) = out.frame_end {
-            self.on_frame_end(fe);
+            let time_s = (win.start + self.bb_to_input) as Real / Real::from(SAMPLE_RATE);
+            self.on_frame_end(fe, time_s);
         }
         if self.state == RxState::Acquisition && self.acq.is_none() {
             self.symbols_without_fac += 1;
@@ -674,9 +720,30 @@ impl Receiver {
     /// it would reset the long deinterleaver, DecDRM `fac_confirmed`). Its frame's
     /// cells are kept meanwhile and decoded with whatever configuration wins, so a
     /// genuine change loses no frame. The first FAC after acquisition counts at once.
-    fn on_frame_end(&mut self, fe: FrameEnd) {
-        let FrameEnd { fac, msc, gap } = fe;
+    fn on_frame_end(&mut self, fe: FrameEnd, time_s: Real) {
+        let FrameEnd {
+            fac,
+            fac_cells,
+            msc,
+            msc_chan,
+            msc_carrier,
+            gap,
+        } = fe;
         let fac_cfg = fac.as_ref().map(|f| f.msc_config(self.mode));
+        if self.cfg.frame_cells
+            && let Some(chain) = self.chain.as_ref()
+        {
+            self.events.push(ReceiverEvent::Cells(FrameCells {
+                time_s,
+                mode: self.mode,
+                bandwidth: chain.bandwidth(),
+                fac_cells,
+                fac: fac.clone(),
+                msc: msc.clone(),
+                msc_chan,
+                msc_carrier,
+            }));
+        }
         match fac {
             Some(f) => {
                 self.status.fac_ok += 1;
@@ -753,6 +820,10 @@ impl Receiver {
 
     /// Decode one frame's MSC cells; `fac_cfg` is what the frame's own FAC said.
     fn decode_frame(&mut self, cells: &[EqCell], gap: bool, fac_cfg: Option<MscConfig>) {
+        if self.cfg.frame_cells {
+            // The diversity combiner decodes.
+            return;
+        }
         let Some(dec) = self.msc.as_mut() else { return };
         if cells.len() != dec.cells() {
             // Collected with another carrier layout (bandwidth just changed).

@@ -8,7 +8,7 @@ use crate::theme::*;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Ui, pos2, vec2};
 use hamdrm_core::mlc::MlcParams;
 use hamdrm_core::params::{Interleave, Mode, MscConfig, Qam};
-use hamdrm_engine::{RxState, RxStatus};
+use hamdrm_engine::{DiversityView, RxState, RxStatus};
 
 /// 4-QAM rate 1/2 (ours): threshold in mode B 2.5 kHz, and whether it was measured.
 const QAM4_HALF_SNR: f64 = 5.0;
@@ -364,4 +364,100 @@ pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
             }
         });
     });
+}
+
+/// What the person asked for in the diversity part of the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiversityAction {
+    /// Pick I/Q recordings and receive them.
+    OpenIq,
+    /// Add a recording to the ones in use.
+    AddRecording,
+    /// Go back to the sound card.
+    SoundCard,
+}
+
+/// The diversity part of the card: one row per branch (a sideband of an I/Q
+/// recording) with its SNR, its share of the combining weight as a bar, and the
+/// buttons that open recordings. Without a diversity input only the button shows.
+pub fn diversity(ui: &mut Ui, d: Option<&DiversityView>) -> Option<DiversityAction> {
+    let mut action = None;
+    ui.add_space(4.0);
+    if let Some(d) = d {
+        let frames = d.combined + d.single + d.lost;
+        ui.label(
+            RichText::new(format!(
+                "Diversity · {} branches · {} of {} frames combined",
+                d.branches.len(),
+                d.combined,
+                frames
+            ))
+            .size(12.0)
+            .color(DIM),
+        )
+        .on_hover_text(
+            "Each sideband of each I/Q recording is a branch with its own \
+             synchronisation. The cells of all branches are added by maximum-ratio \
+             combining, and the FAC and the MSC are decoded from the sum. Combined: \
+             frames that two or more branches gave.",
+        );
+        for b in &d.branches {
+            let live = b.snr_db.is_some();
+            let col = match (b.state, b.snr_db) {
+                (_, None) => FAINT,
+                (RxState::Locked, Some(s)) if s >= 6.0 => GOOD,
+                _ => WARN,
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&b.name).color(if live { TEXT } else { FAINT }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = match b.snr_db {
+                        Some(s) => format!("{s:4.1} dB · {:2.0} %", 100.0 * b.share),
+                        None => match b.state {
+                            RxState::Acquisition => "searching".to_string(),
+                            _ => "no frame".to_string(),
+                        },
+                    };
+                    ui.label(RichText::new(text).monospace().size(12.0).color(DIM));
+                });
+            })
+            .response
+            .on_hover_text(format!(
+                "SNR of this branch in the last frame and its share of the combined \
+                 signal. {} frames given, {} with its own FAC good.",
+                b.frames, b.fac_ok
+            ));
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::same(2), WELL_BAR);
+            let w = rect.width() * b.share.clamp(0.0, 1.0) as f32;
+            if w > 0.5 {
+                let fill = egui::Rect::from_min_size(rect.min, vec2(w, rect.height()));
+                p.rect_filled(fill, CornerRadius::same(2), col);
+            }
+            ui.add_space(2.0);
+        }
+    }
+    ui.horizontal(|ui| {
+        if ui
+            .small_button("Open I/Q…")
+            .on_hover_text(
+                "Receive I/Q recordings (stereo WAV: I left, Q right) of an AM broadcast \
+                 that has a HamDRM signal in its audio. Pick two or more recordings of \
+                 the same transmission to combine them.",
+            )
+            .clicked()
+        {
+            action = Some(DiversityAction::OpenIq);
+        }
+        if d.is_some() {
+            if ui.small_button("Add recording…").clicked() {
+                action = Some(DiversityAction::AddRecording);
+            }
+            if ui.small_button("Sound card").clicked() {
+                action = Some(DiversityAction::SoundCard);
+            }
+        }
+    });
+    action
 }

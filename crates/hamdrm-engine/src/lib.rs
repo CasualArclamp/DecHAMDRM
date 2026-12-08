@@ -20,7 +20,8 @@ use decdsss_audio::{InputOptions, InputStream, OutputOptions, OutputStream};
 use decdsss_rig::Ptt;
 pub use hamdrm_core::Cplx;
 use hamdrm_core::fac::{AudioCoding, EXT_NEURAL_VOICE, Service, ext_has};
-use hamdrm_core::rx::{Receiver, ReceiverEvent};
+use hamdrm_core::rx::diversity::{DiversityInput, DiversityReceiver};
+use hamdrm_core::rx::{Receiver, ReceiverEvent, Sideband};
 use hamdrm_data::bsr::BSR_NAME;
 use hamdrm_data::hybrid::{self, HybridLink};
 use hamdrm_data::receive::{FileEvent, FileReceiver};
@@ -46,8 +47,12 @@ const LOG_LINES: usize = 300;
 pub enum Input {
     /// A sound card input (`None` = system default).
     Sound(Option<String>),
-    /// A 48 kHz WAV file, played at `speed` × real time (0 = as fast as possible).
+    /// A WAV file, played at `speed` × real time (0 = as fast as possible).
     File { path: PathBuf, speed: f64 },
+    /// I/Q recordings (stereo WAV: I left, Q right) of one AM broadcast with a
+    /// HamDRM signal in its audio: the sidebands of all of them are combined
+    /// (`hamdrm_core::rx::diversity`).
+    Iq { paths: Vec<PathBuf>, speed: f64 },
     /// No input (transmit only).
     None,
 }
@@ -224,9 +229,41 @@ pub struct View {
     pub msc_cer: Option<f64>,
     /// File input finished.
     pub eof: bool,
+    /// The branches of a diversity input (`Input::Iq`).
+    pub diversity: Option<DiversityView>,
     pub voice: Option<VoiceView>,
     /// Neural voice weights present.
     pub neural_ready: bool,
+}
+
+/// One branch of a diversity input.
+#[derive(Debug, Clone)]
+pub struct BranchView {
+    /// "DRM1 upper": the recording and the sideband.
+    pub name: String,
+    pub state: RxState,
+    /// SNR of the branch in the last combined frame (mean |H|²/σ²), dB; `None`:
+    /// the branch gave no cells for it.
+    pub snr_db: Option<f64>,
+    /// Its share of the combining weight in that frame, 0..1.
+    pub share: f64,
+    /// Frames the branch gave, and how many with its own FAC good.
+    pub frames: u64,
+    pub fac_ok: u64,
+}
+
+/// A diversity input for the display.
+#[derive(Debug, Clone, Default)]
+pub struct DiversityView {
+    pub branches: Vec<BranchView>,
+    /// Frames decoded from two or more branches, from one, and frames no branch gave.
+    pub combined: u64,
+    pub single: u64,
+    pub lost: u64,
+    /// FACs that only the combination decoded.
+    pub fac_rescued: u64,
+    /// The recordings of the input.
+    pub paths: Vec<PathBuf>,
 }
 
 /// Handle to the worker thread.
@@ -282,6 +319,13 @@ enum Source {
         speed: f64,
         started: Instant,
     },
+    /// Interleaved I/Q at 48 kHz per recording; `pos` counts frames.
+    Iq {
+        recs: Vec<Vec<f32>>,
+        pos: usize,
+        speed: f64,
+        started: Instant,
+    },
     None,
 }
 
@@ -303,6 +347,9 @@ struct Worker {
     output: Option<OutputStream>,
     ptt: Arc<Ptt>,
     rx: Receiver,
+    /// The combined receiver of an I/Q input (then `rx` idles).
+    div: Option<DiversityReceiver>,
+    div_names: Vec<String>,
     files: FileReceiver,
     /// Leading bytes of the objects in reception, by transport id, with the number
     /// of segments they were built from.
@@ -338,6 +385,8 @@ impl Worker {
         let ptt = Arc::new(Ptt::open(opts.ptt.clone()));
         let mut w = Self {
             rx: Receiver::new(opts.rx.clone()),
+            div: None,
+            div_names: Vec::new(),
             files: FileReceiver::new(),
             partials: HashMap::new(),
             wf: Waterfall::new(),
@@ -383,6 +432,8 @@ impl Worker {
 
     fn open_input(&mut self, input: Input) {
         self.source = Source::None;
+        self.div = None;
+        self.div_names.clear();
         let mut err = None;
         match &input {
             Input::Sound(dev) => {
@@ -422,15 +473,52 @@ impl Worker {
                 }
                 Err(e) => err = Some(e),
             },
+            Input::Iq { paths, speed } => {
+                let mut recs = Vec::new();
+                for p in paths {
+                    match read_recording(p) {
+                        Ok((s, 2)) => recs.push(s),
+                        Ok(_) => err = Some(format!("{}: I/Q needs a stereo WAV", p.display())),
+                        Err(e) => err = Some(e),
+                    }
+                }
+                if err.is_none() && !recs.is_empty() {
+                    let names: Vec<String> = paths.iter().map(|p| file_stem(p)).collect();
+                    self.log(format!("input: I/Q {}", names.join(" + ")));
+                    self.set_names(Some(format!("I/Q {}", names.join(" + "))), None);
+                    let inputs = vec![DiversityInput::Iq; recs.len()];
+                    let div = DiversityReceiver::new(&inputs, &self.opts.rx);
+                    self.div_names = div
+                        .branches()
+                        .iter()
+                        .zip(div.branch_inputs())
+                        .map(|(r, &i)| {
+                            let side = match r.config().iq {
+                                Some(Sideband::Lower) => "lower",
+                                _ => "upper",
+                            };
+                            format!("{} {side}", names[i])
+                        })
+                        .collect();
+                    self.div = Some(div);
+                    self.source = Source::Iq {
+                        recs,
+                        pos: 0,
+                        speed: *speed,
+                        started: Instant::now(),
+                    };
+                }
+            }
             Input::None => {}
         }
         if let Some(e) = &err {
             self.log(e.clone());
         }
-        self.view
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .input_error = err;
+        {
+            let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+            v.input_error = err;
+            v.eof = false;
+        }
         self.rx.restart();
         self.opts.input = input;
     }
@@ -690,6 +778,10 @@ impl Worker {
     }
 
     fn receive_step(&mut self) {
+        if matches!(self.source, Source::Iq { .. }) {
+            self.receive_iq_step();
+            return;
+        }
         let block = match &mut self.source {
             Source::Sound(s) => {
                 // 40 ms blocks: the plots follow the signal symbol by symbol.
@@ -722,7 +814,7 @@ impl Worker {
                 *pos = end;
                 b
             }
-            Source::None => {
+            Source::Iq { .. } | Source::None => {
                 std::thread::sleep(Duration::from_millis(20));
                 return;
             }
@@ -735,6 +827,74 @@ impl Worker {
         self.input_db = 10.0 * (p + 1e-12).log10();
         self.wf.push(&block, &mut self.new_rows);
         for ev in self.rx.push(&block) {
+            self.rx_event(ev);
+        }
+    }
+
+    /// 40 ms of every I/Q recording into the combined receiver.
+    fn receive_iq_step(&mut self) {
+        let Source::Iq {
+            recs,
+            pos,
+            speed,
+            started,
+        } = &mut self.source
+        else {
+            return;
+        };
+        let longest = recs.iter().map(|r| r.len() / 2).max().unwrap_or(0);
+        let Some(div) = self.div.as_mut() else { return };
+        let mut events = Vec::new();
+        if *pos >= longest {
+            let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+            if !v.eof {
+                v.eof = true;
+                drop(v);
+                events = div.flush();
+            } else {
+                drop(v);
+                std::thread::sleep(Duration::from_millis(20));
+                return;
+            }
+        } else {
+            if *speed > 0.0 {
+                let due = started.elapsed().as_secs_f64() * *speed * f64::from(RATE);
+                if (*pos as f64) > due {
+                    std::thread::sleep(Duration::from_millis(5));
+                    return;
+                }
+            }
+            let end = (*pos + 1920).min(longest);
+            for (i, r) in recs.iter().enumerate() {
+                let from = (*pos * 2).min(r.len());
+                let to = (end * 2).min(r.len());
+                if to > from {
+                    events.extend(div.push(i, &r[from..to]));
+                }
+            }
+            // The waterfall and the level show the first recording's in-phase
+            // part: the two sidebands folded onto the audio band.
+            let r = &recs[0];
+            let block: Vec<f32> = r[(*pos * 2).min(r.len())..(end * 2).min(r.len())]
+                .iter()
+                .step_by(2)
+                .copied()
+                .collect();
+            *pos = end;
+            if !block.is_empty() {
+                let mean = block.iter().sum::<f32>() / block.len() as f32;
+                // Without the carrier (a DC term here).
+                let block: Vec<f32> = block.iter().map(|v| v - mean).collect();
+                let p = block
+                    .iter()
+                    .map(|v| f64::from(*v) * f64::from(*v))
+                    .sum::<f64>()
+                    / block.len() as f64;
+                self.input_db = 10.0 * (p + 1e-12).log10();
+                self.wf.push(&block, &mut self.new_rows);
+            }
+        }
+        for ev in events {
             self.rx_event(ev);
         }
     }
@@ -1068,7 +1228,42 @@ impl Worker {
     }
 
     fn publish(&mut self) {
-        let vis = self.rx.visuals();
+        let (vis, status) = match &self.div {
+            Some(d) => {
+                let mut vis = d.branches()[d.best_branch()].visuals();
+                // The constellation of the combined cells.
+                vis.chain.msc = d.last_cells().to_vec();
+                (vis, d.status())
+            }
+            None => (self.rx.visuals(), self.rx.status().clone()),
+        };
+        let diversity = self.div.as_ref().map(|d| {
+            let st = d.stats();
+            let by = &st.frames_by_branches;
+            DiversityView {
+                branches: d
+                    .branches()
+                    .iter()
+                    .enumerate()
+                    .map(|(b, r)| BranchView {
+                        name: self.div_names.get(b).cloned().unwrap_or_default(),
+                        state: r.status().state,
+                        snr_db: st.snr_db[b],
+                        share: st.shares[b],
+                        frames: st.branch_frames[b],
+                        fac_ok: st.branch_fac_ok[b],
+                    })
+                    .collect(),
+                combined: by.iter().skip(2).sum(),
+                single: by.get(1).copied().unwrap_or(0),
+                lost: by.first().copied().unwrap_or(0),
+                fac_rescued: st.fac_rescued,
+                paths: match &self.opts.input {
+                    Input::Iq { paths, .. } => paths.clone(),
+                    _ => Vec::new(),
+                },
+            }
+        });
         let mut objects = Vec::new();
         for o in self.files.objects() {
             let n = o.total.unwrap_or(o.segments.len());
@@ -1106,7 +1301,9 @@ impl Worker {
             });
         }
         let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
-        v.status = self.rx.status().clone();
+        let acquiring = status.state == RxState::Acquisition;
+        v.status = status;
+        v.diversity = diversity;
         v.chain = vis.chain;
         // The trace comes from the waterfall's high-resolution FFT (2.9 Hz bins).
         v.spectrum_db = self.wf.spectrum_db();
@@ -1134,12 +1331,18 @@ impl Worker {
         v.ptt = Some(self.ptt.status());
         v.heard.clone_from(&self.heard);
         v.crc_errors = self.files.crc_errors();
-        v.msc_cer = self
-            .msc_cer
-            .filter(|_| self.rx.status().state != RxState::Acquisition);
+        v.msc_cer = self.msc_cer.filter(|_| !acquiring);
         v.voice.clone_from(&self.voice_view);
         v.neural_ready = neural_weights().is_some();
     }
+}
+
+/// The file name without its extension.
+fn file_stem(p: &Path) -> String {
+    p.file_stem().map_or_else(
+        || p.display().to_string(),
+        |s| s.to_string_lossy().into_owned(),
+    )
 }
 
 fn file_name(p: &Path) -> String {
@@ -1165,17 +1368,11 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
         .expect("free name")
 }
 
-/// Read a WAV as mono f32 at 48 kHz.
-pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
+/// Read a WAV of any sample rate as interleaved f32 at 48 kHz, with its channel
+/// count (DecDRM's polyphase resampler, channel by channel).
+pub fn read_recording(path: &Path) -> Result<(Vec<f32>, usize), String> {
     let mut r = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let spec = r.spec();
-    if spec.sample_rate != RATE {
-        return Err(format!(
-            "{}: {} Hz, 48 kHz needed",
-            path.display(),
-            spec.sample_rate
-        ));
-    }
     let ch = usize::from(spec.channels.max(1));
     let all: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => r.samples::<f32>().filter_map(Result::ok).collect(),
@@ -1187,6 +1384,35 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
                 .collect()
         }
     };
+    if spec.sample_rate == RATE {
+        return Ok((all, ch));
+    }
+    use decdrm_core::Cplx;
+    let frames = all.len() / ch;
+    let ratio = f64::from(RATE) / f64::from(spec.sample_rate);
+    let mut chans: Vec<Vec<Cplx>> = Vec::new();
+    for c in 0..ch {
+        let x: Vec<Cplx> = (0..frames)
+            .map(|i| Cplx::new(f64::from(all[i * ch + c]), 0.0))
+            .collect();
+        let mut res = decdrm_core::dsp::resampler::FracResampler::new();
+        let mut y = Vec::new();
+        res.process(&x, ratio, &mut y);
+        chans.push(y);
+    }
+    let n = chans.iter().map(|c| c.len()).min().unwrap_or(0);
+    let mut out = Vec::with_capacity(n * ch);
+    for i in 0..n {
+        for c in &chans {
+            out.push(c[i].re as f32);
+        }
+    }
+    Ok((out, ch))
+}
+
+/// Read a WAV as mono f32 at 48 kHz (any sample rate, channels mixed).
+pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
+    let (all, ch) = read_recording(path)?;
     Ok(all
         .chunks(ch)
         .map(|c| c.iter().sum::<f32>() / ch as f32)
