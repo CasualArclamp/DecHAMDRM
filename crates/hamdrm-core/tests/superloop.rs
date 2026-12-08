@@ -4,11 +4,13 @@
 //! `cargo test --release -p hamdrm-core --test superloop -- --ignored --nocapture`
 //! runs the threshold sweep.
 
-use decdrm_core::channel::Rng;
+use decdrm_core::channel::{ChannelConfig, ChannelModel, ChannelSimulator, Path, Rng};
+use decdrm_core::dsp::fft::Fft;
 use hamdrm_core::params::{Bandwidth, Guard, Layout, Mode, SAMPLE_RATE};
 use hamdrm_core::rx::superrx::{SuperEvent, SuperReceiver};
 use hamdrm_core::rx::{ReceiverConfig, SNR_REF_BW_HZ};
 use hamdrm_core::tx::SuperTransmitter;
+use hamdrm_core::{Cplx, Real};
 
 /// Send a lead-in group and `groups` groups of `mode` with white noise; returns (blocks sent, blocks
 /// received right, groups reported).
@@ -29,6 +31,74 @@ fn run_layout(
     snr_db: Option<f64>,
     seed: u64,
 ) -> (usize, usize, usize) {
+    run_channel(layout, mode, groups, snr_db, seed, None)
+}
+
+/// The HF channels of ITU-R F.1487 (two paths of equal power, Gaussian Doppler
+/// spectrum, the Doppler spread is 2σ): `good`, `moderate`, `poor`, and `flat`: one
+/// path with a spread of 1 Hz, the worst case for a code that needs diversity.
+fn hf_channel(name: &str) -> Option<ChannelModel> {
+    let two = |delay_ms, spread| {
+        ChannelModel::custom(vec![
+            Path::new(0.0, 1.0, 0.0, spread),
+            Path::new(delay_ms, 1.0, 0.0, spread),
+        ])
+    };
+    match name {
+        "good" => Some(two(0.5, 0.1)),
+        "moderate" => Some(two(1.0, 0.5)),
+        "poor" => Some(two(2.0, 1.0)),
+        "flat" => Some(ChannelModel::custom(vec![Path::new(0.0, 1.0, 0.0, 1.0)])),
+        _ => None,
+    }
+}
+
+/// The channel on the analytic signal of the audio (exact, by FFT), as in
+/// `loopback.rs`.
+fn fade(audio: &[f32], model: &ChannelModel, seed: u64) -> Vec<f32> {
+    let n = audio.len();
+    let mut fft = Fft::new(n);
+    let mut v: Vec<Cplx> = audio
+        .iter()
+        .map(|&r| Cplx::new(Real::from(r), 0.0))
+        .collect();
+    fft.forward(&mut v);
+    for (k, c) in v.iter_mut().enumerate() {
+        let w = if k == 0 || (n.is_multiple_of(2) && k == n / 2) {
+            1.0
+        } else if k < n.div_ceil(2) {
+            2.0
+        } else {
+            0.0
+        };
+        *c *= w / n as Real;
+    }
+    fft.inverse(&mut v);
+    let cfg = ChannelConfig {
+        model: model.clone(),
+        snr_db: None,
+        freq_offset_hz: 0.0,
+        sample_rate_offset_ppm: 0.0,
+        seed,
+    };
+    let mut sim = ChannelSimulator::with_reference(1.0, SNR_REF_BW_HZ, SNR_REF_BW_HZ, cfg);
+    let mut out = Vec::new();
+    for c in v.chunks(4096) {
+        sim.process(c, &mut out);
+    }
+    out.iter().map(|c| c.re as f32).collect()
+}
+
+/// As [`run`], with a layout and a fading channel. The SNR is that of the mean
+/// signal power (the channel has a mean power gain of 1).
+fn run_channel(
+    layout: Layout,
+    mode: usize,
+    groups: usize,
+    snr_db: Option<f64>,
+    seed: u64,
+    model: Option<&ChannelModel>,
+) -> (usize, usize, usize) {
     let mut rng = Rng::new(seed);
     let mut tx = SuperTransmitter::new(layout, mode, "TEST1").unwrap();
     let mut audio: Vec<f32> = vec![0.0; SAMPLE_RATE as usize / 2];
@@ -46,12 +116,15 @@ fn run_layout(
     tx.push_tail(&mut audio);
     let signal = audio.len();
     audio.extend(std::iter::repeat_n(0.0, SAMPLE_RATE as usize * 2));
+    let power: f64 = audio[SAMPLE_RATE as usize / 2..signal]
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        / (signal - SAMPLE_RATE as usize / 2) as f64;
+    if let Some(m) = model {
+        audio = fade(&audio, m, seed);
+    }
     if let Some(snr) = snr_db {
-        let power: f64 = audio[SAMPLE_RATE as usize / 2..signal]
-            .iter()
-            .map(|&v| f64::from(v) * f64::from(v))
-            .sum::<f64>()
-            / (signal - SAMPLE_RATE as usize / 2) as f64;
         // Noise power in the reference bandwidth; the full band is 24 kHz.
         let var = power / 10f64.powf(snr / 10.0) * (f64::from(SAMPLE_RATE) / 2.0) / SNR_REF_BW_HZ;
         let sd = var.sqrt();
@@ -161,6 +234,48 @@ fn trace_one() {
         "
 {good} of {sent} blocks, {reported} groups"
     );
+}
+
+/// Blocks received on the HF channels (slow). `FADE_CHANNELS=poor,flat`,
+/// `FADE_MODES=1,3`, `FADE_SNR=0,4,8`, `FADE_GROUPS=30` and `SUPER_GUARD` choose a
+/// part of it.
+#[test]
+#[ignore]
+fn fading_sweep() {
+    let list = |k: &str, d: &str| -> Vec<String> {
+        std::env::var(k)
+            .unwrap_or_else(|_| d.to_string())
+            .split(',')
+            .map(str::to_string)
+            .collect()
+    };
+    let num = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let m = Mode::all_guards()[num("SUPER_GUARD", 1)];
+    let layout = Layout::new(m, Bandwidth::Wide);
+    let groups = num("FADE_GROUPS", 30);
+    for ch in list("FADE_CHANNELS", "good,moderate,poor,flat") {
+        let model = hf_channel(&ch).expect("a channel name");
+        for mode in list("FADE_MODES", "0,1,3,5,6,8,10") {
+            let mode: usize = mode.parse().unwrap();
+            for snr in list("FADE_SNR", "0,3,6,9,12,15,18,21,24,27,30") {
+                let snr: f64 = snr.parse().unwrap();
+                let (sent, good, reported) =
+                    run_channel(layout, mode, groups, Some(snr), 11, Some(&model));
+                eprintln!(
+                    "FADE {ch} {m} mode {mode} {}: {snr:.0} dB → {good} of {sent} blocks, {reported} groups",
+                    hamdrm_super::LADDER[mode]
+                );
+                if good == sent {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Thresholds of all modes through the whole chain (slow).

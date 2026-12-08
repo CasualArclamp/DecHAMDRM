@@ -391,12 +391,14 @@ This replaces the plan in *Better-FEC modes* above.
    the FAC extension byte (`0xC0` + mode). `SuperTransmitter`, `SuperReceiver`.
 3a. [~] Synchronisation below the FAC threshold: the pilot lock
    (`ReceiverConfig::pilot_lock`) is done and takes the chain to -2.5 dB. Open below
-   -3 dB: the robustness mode detection picks a wrong mode, the time-pilot monitor
-   gives false alarms, and the frequency search finds nothing at -5 dB.
+   -3 dB in white noise: the robustness mode detection picks a wrong mode and the
+   frequency search finds nothing at -5 dB. The false alarms of the time-pilot
+   monitor are gone (see *Fading tests*).
 4. [x] Guard interval options (1/4, 1/8, 1/16, 1/32 of the useful symbol) with
    detection in the receiver (see *Guard interval options*). Only the HamDRM guard
    interval lets EasyPal and EasyDRF read the FAC.
-5. [ ] Transmitter and receiver in `hamdrm-core`; loopback on the Watterson simulator.
+5. [x] Transmitter and receiver in `hamdrm-core`; loopback on the Watterson simulator
+   (see *Fading tests*).
 6. [ ] Iterative channel estimation: decoded blocks become pilots, the block decodes
    again. Only for blocks that fail the first pass.
 7. [ ] Fountain code over the file segments; a repeat request asks for a number of
@@ -592,6 +594,75 @@ multipath longer than the guard.
 `SuperTransmitter::push_tail` sends one more frame at the end of a transmission. The
 channel estimation of a frame needs the symbols after it; without the tail the last
 group can lose its last frame.
+
+### Fading tests (step 5)
+
+`tests/superloop.rs`, `fading_sweep`, and for the HamDRM modes `tests/loopback.rs`,
+`fading_sweep` (both `--ignored`). The channel is the Watterson model of DecDRM
+(`decdrm_core::channel`) on the audio. The channels are those of ITU-R F.1487, two
+paths of equal power:
+
+| Channel | Delay | Doppler spread |
+|---|---|---|
+| good | 0.5 ms | 0.1 Hz |
+| moderate | 1 ms | 0.5 Hz |
+| poor | 2 ms | 1 Hz |
+| flat | one path | 1 Hz |
+
+Mode B, 2.5 kHz, HamDRM guard. The SNR is the mean signal power to the noise in
+2.5 kHz. The figure is the SNR at which 90 % of the blocks (HamDRM: of the frames,
+long interleaver) are good, from a 2 dB grid: 40 groups (160 to 300 s) for
+SuperHAMDRM, 400 frames (160 s) for HamDRM, one channel seed.
+
+| SuperHAMDRM mode | Bits/cell | good | moderate | poor | flat |
+|---|---|---|---|---|---|
+| 0, BPSK 1/4 | 0.19 | -1.5 dB | -2.3 dB | -2.2 dB | -2.2 dB |
+| 1, QPSK 1/4 | 0.38 | 1.6 | 1.3 | 1.2 | 1.5 |
+| 3, QPSK 1/2 | 0.87 | 5.8 | 5.5 | 5.4 | 5.8 |
+| 5, QPSK 2/3 | 1.31 | 9.3 | 9.5 | 9.1 | 9.8 |
+| 6, 16-QAM 1/2 | 1.74 | 10.9 | 10.9 | 10.0 | 11.4 |
+| 8, 16-QAM 3/4 | 2.89 | 16.5 | 17.0 | 16.0 | 17.6 |
+| 10, 64-QAM 3/4 | 4.34 | 21.6 | 21.6 | 21.6 | 22.5 |
+
+| HamDRM code | Bits/cell | good | moderate | poor | flat |
+|---|---|---|---|---|---|
+| 4-QAM 1/2 (ours) | 0.99 | 7.8 dB | 8.8 dB | 8.5 dB | 9.2 dB |
+| 4-QAM 3/5 | 1.18 | 9.7 | 10.8 | 10.5 | 11.1 |
+| 16-QAM prot 0 | 1.98 | 12.9 | 13.8 | 13.5 | 13.8 |
+| 16-QAM prot 1 | 2.47 | 15.6 | 16.6 | 16.3 | 17.2 |
+| 64-QAM prot 0 | 2.97 | 17.8 | 18.8 | 18.0 | 19.4 |
+| 64-QAM prot 1 | 3.55 | 19.7 | 20.7 | 20.2 | 21.3 |
+
+What the figures show:
+
+- At a like rate SuperHAMDRM is 2 to 3.5 dB better on the poor channel: mode 3
+  against 4-QAM 1/2 (5.4 and 8.5 dB), mode 6 against 16-QAM prot 0 (10.0 and
+  13.5 dB), mode 8 against 64-QAM prot 0 (16.0 and 18.0 dB). Mode 5 has 11 % more
+  data than 4-QAM 3/5 and needs 1.4 dB less.
+- Modes 0 and 1 work 7 to 10 dB below the most robust HamDRM code.
+- SuperHAMDRM gets all blocks at a high SNR. The HamDRM 64-QAM codes give wrong
+  frames that pass as good at 20 dB on the poor channel (9 and 44 of 400).
+- The good channel is not easier than the poor one: its fades are 10 s long, longer
+  than a group. Only the fountain code (step 7) helps there.
+- The loss against the cell-fading limit (*The codec*, plus 1.7 dB) is about 2 dB
+  for modes 1 and 3. The parts of it are the channel estimation and the limited
+  length of a group. Iterative channel estimation (step 6) aims at the first part.
+
+**The averaged alignment monitor.** The first sweep showed a receiver fault. While
+it tracks, the frame synchronisation compares the symbol of the largest time-pilot
+correlation with the frame counter, and two wrong results in a row start a
+resynchronisation. In noise or in a fade the single correlations point at random
+symbols, so with `pilot_lock` the receiver resynchronised each few seconds and threw
+frames away (mode 0 at -2 dB on the poor channel: 81 times in 300 s, 15 of 40 blocks
+good). With `pilot_lock`, `FrameSync` now averages the correlation of each symbol
+position over frames (time constant 5 frames) and reports a lost alignment when the
+largest average is at a wrong symbol at the end of 4 successive frames. The same
+case now gives 40 of 40 blocks with 2 resynchronisations. The HamDRM receiver keeps
+its monitor. A true timing jump is found later than before (about 2 to 4 s); that
+is not tested yet with `pilot_lock`.
+
+Not done: more than one channel seed, the other guard intervals in fading, and
+multipath longer than the guard.
 
 ## Open items
 

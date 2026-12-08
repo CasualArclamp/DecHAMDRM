@@ -121,7 +121,11 @@ impl SymbolChain {
         fac_dec.metric = cfg.metric;
         Self {
             ofdm: OfdmDemod::new(&map),
-            frame: FrameSync::new(&map),
+            frame: {
+                let mut f = FrameSync::new(&map);
+                f.set_averaged_monitor(cfg.pilot_lock);
+                f
+            },
             chanest: ChannelEstimator::new(Arc::clone(&map)),
             cells: Vec::new(),
             recent: VecDeque::new(),
