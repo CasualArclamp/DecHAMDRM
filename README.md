@@ -46,8 +46,8 @@ with **EasyPal**, **EasyDRF** and **QSSTV**.
 |---|---|
 | ![Channel tab](docs/images/releases/v0.1.0/channel.png) | ![JPEG 2000 transcoder](docs/images/releases/v0.1.0/transcoder.png) |
 | Channel tab | Picture → JPEG 2000 transcoder |
-| ![Digital voice](docs/images/releases/v0.1.0/voice.png) | |
-| Receiving neural digital voice | |
+| ![Digital voice](docs/images/releases/v0.1.0/voice.png) | ![Diversity reception](docs/images/releases/v0.2.0/diversity.png) |
+| Receiving neural digital voice | Three I/Q recordings of one AM broadcast, six branches combined |
 
 ## Interoperability
 
