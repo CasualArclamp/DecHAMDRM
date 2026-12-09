@@ -63,7 +63,7 @@ impl Default for SuperSettings {
             guard: Guard::Standard,
             extra_pct: 20,
             clip: true,
-            depth: 1,
+            depth: 2,
         }
     }
 }

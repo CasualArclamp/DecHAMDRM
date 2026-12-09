@@ -916,7 +916,7 @@ some groups come in a good moment. The fountain code makes use of such blocks, s
 for a signal below the threshold, depth 1 and more repair blocks can be better.
 
 The window has *Interleave: off / 13 s / 26 s / 51 s* (the span for the mode and
-layout); the default is 4 groups (preference `super_depth`). The cable loop passes
+layout); the default is 2 groups (preference `super_depth`). The cable loop passes
 with mode 3 depth 4, mode 10 depth 2 and mode 0 depth 2.
 
 Not checked: a radio path, and the moderate channel with fine SNR steps.

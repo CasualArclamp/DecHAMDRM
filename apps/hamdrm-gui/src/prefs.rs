@@ -83,7 +83,7 @@ impl Default for Prefs {
             super_guard: Guard::Standard,
             super_extra: 20,
             super_clip: true,
-            super_depth: 4,
+            super_depth: 2,
             tx_voice: false,
         }
     }
@@ -169,7 +169,7 @@ impl Prefs {
         p.super_depth = num("super_depth")
             .map(|v| v as usize)
             .filter(|d| hamdrm_engine::DEPTHS.contains(d))
-            .unwrap_or(4);
+            .unwrap_or(2);
         p.tx_voice = get("tx_source") == Some("voice");
         p.ptt = PttConfig::from_lookup(|k| map.get(k).map(String::as_str));
         p
