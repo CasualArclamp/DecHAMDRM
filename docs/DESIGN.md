@@ -1141,6 +1141,20 @@ Other changes of this date:
   2057 Hz) all first groups decode at 15 dB.
 - The start adds 2.2 s to a transmission in mode B.
 
+### Band-pass filter on the transmit signal (2026-12-09)
+
+- An OFDM symbol has a sharp start and end, so the signal has sidebands that
+  fall slowly: −16 dB at 120 Hz outside the band, −30 dB at 1500 Hz.
+- All OFDM transmit jobs (HamDRM files, voice, SuperHAMDRM, SuperTEST) now go
+  through `tx::BandFilter`: a linear-phase FIR with a Kaiser window, flat to one
+  carrier outside the band, then 60 dB down after 50 Hz. Measured: −62 dB at
+  120 Hz outside, below −100 dB at 600 Hz.
+- In the band the filter is a plain delay of 35 ms. The MER of a clean signal
+  with peak reduction stays near 14.7 dB (14.5 dB without the filter).
+- Tune and waterfall text do not go through the filter.
+- The receiver has no such filter of its own for this purpose; this is a
+  transmit change only.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.

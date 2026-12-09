@@ -409,6 +409,83 @@ pub struct SuperTransmitter {
     test_count: usize,
 }
 
+/// A band-pass filter for the transmit signal: it takes away the sidebands of
+/// the OFDM signal below the first and above the last carrier.
+///
+/// An OFDM symbol has a sharp start and end, so each carrier has sidebands that
+/// fall slowly (about 6 dB for each doubling of the distance). The filter is a
+/// linear-phase FIR (Kaiser window): flat to one carrier outside the band, then
+/// 60 dB down after 50 Hz. In the band it is a plain delay of 35 ms, so only
+/// the carriers at the two ends see a small change.
+pub struct BandFilter {
+    taps: Vec<f32>,
+    /// The last `taps.len() − 1` input samples.
+    history: Vec<f32>,
+}
+
+impl BandFilter {
+    /// The filter for the carriers of `layout` with the DC carrier at `dc_freq`.
+    pub fn new(layout: crate::params::Layout, dc_freq: Real) -> Self {
+        const TRANSITION_HZ: Real = 50.0;
+        const STOP_DB: Real = 60.0;
+        let fs = Real::from(SAMPLE_RATE);
+        let (kmin, kmax) = layout.carrier_range();
+        let df = layout.mode.carrier_spacing();
+        // The −6 dB points: half a transition outside the flat part.
+        let low = (dc_freq + (Real::from(kmin) - 1.0) * df - TRANSITION_HZ / 2.0).max(0.0);
+        let high = dc_freq + (Real::from(kmax) + 1.0) * df + TRANSITION_HZ / 2.0;
+        // Kaiser's rules for the length and the window.
+        let half = ((STOP_DB - 8.0) / (2.285 * 2.0 * PI * TRANSITION_HZ / fs) / 2.0).ceil() as i64;
+        let beta = 0.1102 * (STOP_DB - 8.7);
+        let i0 = |x: Real| -> Real {
+            let (mut sum, mut term) = (1.0, 1.0);
+            for k in 1..40 {
+                term *= (x / 2.0 / Real::from(k)).powi(2);
+                sum += term;
+            }
+            sum
+        };
+        let lowpass = |f: Real, n: i64| -> Real {
+            if n == 0 {
+                2.0 * f / fs
+            } else {
+                (2.0 * PI * f * n as Real / fs).sin() / (PI * n as Real)
+            }
+        };
+        let taps: Vec<f32> = (-half..=half)
+            .map(|n| {
+                let w = i0(beta * (1.0 - (n as Real / half as Real).powi(2)).sqrt()) / i0(beta);
+                ((lowpass(high, n) - lowpass(low, n)) * w) as f32
+            })
+            .collect();
+        Self {
+            history: vec![0.0; taps.len() - 1],
+            taps,
+        }
+    }
+
+    /// The delay of the filter, samples.
+    pub fn delay(&self) -> usize {
+        self.taps.len() / 2
+    }
+
+    /// Filter `samples` in place; the stream continues from the last call.
+    pub fn process(&mut self, samples: &mut [f32]) {
+        let n = self.taps.len();
+        let mut x = std::mem::take(&mut self.history);
+        x.extend_from_slice(samples);
+        for (i, out) in samples.iter_mut().enumerate() {
+            *out = x[i..i + n]
+                .iter()
+                .zip(self.taps.iter().rev())
+                .map(|(a, b)| a * b)
+                .sum();
+        }
+        x.drain(..x.len() - (n - 1));
+        self.history = x;
+    }
+}
+
 /// Frames without data between the tune and the first group of a transmission.
 pub const LEAD_FRAMES: usize = 3;
 

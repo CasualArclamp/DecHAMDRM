@@ -160,6 +160,8 @@ pub(crate) struct TxJob {
     total: usize,
     tail: usize,
     label: String,
+    /// The band-pass filter of the OFDM signals.
+    filter: Option<hamdrm_core::tx::BandFilter>,
 }
 
 impl TxJob {
@@ -172,7 +174,15 @@ impl TxJob {
             total: total + 2 * SILENCE,
             tail: SILENCE,
             label: String::new(),
+            filter: None,
         }
+    }
+
+    /// Take the sidebands outside the carriers of `layout` away
+    /// (`hamdrm_core::tx::BandFilter`).
+    fn with_filter(mut self, layout: Layout, dc_freq: f64) -> Self {
+        self.filter = Some(hamdrm_core::tx::BandFilter::new(layout, dc_freq));
+        self
     }
 
     pub fn with_label(mut self, l: String) -> Self {
@@ -203,6 +213,7 @@ impl TxJob {
             },
             total,
         )
+        .with_filter(s.msc.layout, s.dc_freq)
     }
 
     pub fn files(files: &[(String, Vec<u8>)], s: &TxSettings) -> Self {
@@ -282,17 +293,21 @@ impl TxJob {
         let groups = sources.iter().map(|q| q.1).sum::<usize>() + sup.depth - 1;
         let group = tx.layout().frames * layout.mode.frame_samples();
         let total = tx.start_samples() + groups * group + layout.mode.frame_samples();
-        Some(Self::new(
-            Kind::Super {
-                started: false,
-                tx: Box::new(tx),
-                queue: sources.into_iter().filter(|q| q.1 > 0).collect(),
-                tail_sent: false,
-                new_mode: None,
-                new_guard: None,
-            },
-            total,
-        ))
+        Some(
+            Self::new(
+                Kind::Super {
+                    started: false,
+                    tx: Box::new(tx),
+                    queue: sources.into_iter().filter(|q| q.1 > 0).collect(),
+                    tail_sent: false,
+                    new_mode: None,
+                    new_guard: None,
+                },
+                total,
+            )
+            // The carriers are the same with each guard interval.
+            .with_filter(layout, s.dc_freq),
+        )
     }
 
     /// SuperHAMDRM: change to this mode at the next group limit. `false` if this
@@ -380,6 +395,7 @@ impl TxJob {
             },
             usize::MAX / 4,
         )
+        .with_filter(s.msc.layout, s.dc_freq)
     }
 
     pub fn is_voice(&self) -> bool {
@@ -567,6 +583,11 @@ impl TxJob {
             self.buf = vec![0.0; self.tail];
             self.tail = 0;
         }
+        // The silence at the end also goes through: it brings the last samples
+        // out of the filter.
+        if let Some(f) = self.filter.as_mut() {
+            f.process(&mut self.buf);
+        }
     }
 
     /// Up to `max` samples.
@@ -613,6 +634,68 @@ mod tests {
     /// `SUPER_WAV` set, the audio also goes to that WAV with white noise (`SUPER_SNR`,
     /// dB in 2.5 kHz, default 6), for an unattended run of the window; `SUPER_FILE`
     /// names the file to send.
+    /// The band-pass filter: the sidebands below and above the carriers go down,
+    /// the level in the band stays.
+    #[test]
+    fn band_filter_takes_the_sidebands_away() {
+        use hamdrm_core::tx::BandFilter;
+        let s = TxSettings::default();
+        let layout = s.msc.layout;
+        let mut tx = TxJob::transmitter(&s);
+        let mut audio = Vec::new();
+        for _ in 0..12 {
+            tx.push_frame(&[0x5A; 40], &mut audio);
+        }
+        let mut filtered = audio.clone();
+        let mut f = BandFilter::new(layout, s.dc_freq);
+        f.process(&mut filtered);
+        // The mean power near a frequency, dB (Hann window, 4096 samples).
+        let level = |x: &[f32], hz: f64| -> f64 {
+            let mut sum = 0.0;
+            let mut n = 0;
+            for seg in x[9600..].chunks(4096).filter(|s| s.len() == 4096) {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (i, &v) in seg.iter().enumerate() {
+                    let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / 4096.0).cos();
+                    let p = 2.0 * PI * hz * i as f64 / 48_000.0;
+                    re += f64::from(v) * w * p.cos();
+                    im += f64::from(v) * w * p.sin();
+                }
+                sum += re * re + im * im;
+                n += 1;
+            }
+            10.0 * (sum / f64::from(n)).log10()
+        };
+        let (kmin, kmax) = layout.carrier_range();
+        let df = layout.mode.carrier_spacing();
+        let (low, high) = (
+            s.dc_freq + f64::from(kmin) * df,
+            s.dc_freq + f64::from(kmax) * df,
+        );
+        for (name, hz) in [
+            ("in band", 1000.5),
+            ("first carrier", low + 0.5),
+            ("last carrier", high + 0.5),
+            ("120 Hz below", low - 120.0),
+            ("120 Hz above", high + 120.0),
+            ("600 Hz above", high + 600.0),
+            ("1500 Hz above", high + 1500.0),
+        ] {
+            let (a, b) = (level(&audio, hz), level(&filtered, hz));
+            let reference = level(&audio, 1000.5);
+            eprintln!(
+                "{name:14} {hz:7.1} Hz: {:6.1} dB before, {:6.1} dB after",
+                a - reference,
+                b - reference
+            );
+            if name.contains("carrier") || name == "in band" {
+                assert!((a - b).abs() < 0.5, "{name}");
+            } else {
+                assert!(b - reference < -55.0, "{name}");
+            }
+        }
+    }
+
     #[test]
     fn super_job_carries_a_file() {
         use hamdrm_core::rx::ReceiverConfig;
