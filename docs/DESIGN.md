@@ -399,8 +399,9 @@ This replaces the plan in *Better-FEC modes* above.
    interval lets EasyPal and EasyDRF read the FAC.
 5. [x] Transmitter and receiver in `hamdrm-core`; loopback on the Watterson simulator
    (see *Fading tests*).
-6. [ ] Iterative channel estimation: decoded blocks become pilots, the block decodes
-   again. Only for blocks that fail the first pass.
+6. [-] Iterative channel estimation: decoded blocks become pilots, the block decodes
+   again. Measured and not built: a perfect second pass gains 0.2 dB at most (see
+   *Iterative channel estimation*).
 7. [x] Fountain code over the file (`hamdrm_data::fountain`, `superfile`); a repeat
    request asks for a number of new symbols, not for named ones (see *The fountain
    code*). The request has a format, but no program sends it yet (step 10).
@@ -713,6 +714,49 @@ blocks on the air when the file was complete, as a multiple of K:
 Not done: a program that sends a file or a repeat request (step 10); a display of
 the part of a picture that is there before the file is complete; objects above
 4096 symbols (1.5 MB at rate 1/4, 6.7 MB at rate 5/6).
+
+### Iterative channel estimation (step 6): measured, not built
+
+The idea: after the first decode, the known cells (header, decoded blocks, soft
+decisions of a failed block) are extra pilots. The error of the channel estimate at
+a cell is fitted from the cells around it, the cells are corrected, and the block
+decodes again.
+
+Before the build, a test measured the limit. The receiver got the true value of
+all cells of the group as the reference (a second pass cannot do better), and the
+correction ran on each group. 40 or 60 blocks for each point, mode B at 2.5 kHz,
+good blocks without and with the correction (window of 2 symbols and 3 carriers to
+each side):
+
+| Channel | Mode | SNR | First pass | With true cells |
+|---|---|---|---|---|
+| white noise | 3, QPSK 1/2 | 1.5 dB | 28 of 40 | 24 of 40 |
+| white noise | 6, 16-QAM 1/2 | 6.5 dB | 1 of 40 | 4 of 40 |
+| white noise | 8, 16-QAM 3/4 | 11 dB | 18 of 40 | 19 of 40 |
+| white noise | 10, 64-QAM 3/4 | 16.5 dB | 58 of 60 | 60 of 60 |
+| poor | 6, 16-QAM 1/2 | 9 dB | 20 of 40 | 22 of 40 |
+| poor | 8, 16-QAM 3/4 | 15 dB | 21 of 40 | 23 of 40 |
+| poor | 10, 64-QAM 3/4 | 20 dB | 26 of 60 | 30 of 60 |
+
+- The difference is within the spread of the test, or 0.2 dB at most (64-QAM on
+  the poor channel). Larger and smaller windows are not better; windows of fewer
+  than 20 cells are worse.
+- The reason: with the pilot lock the channel estimate is already good. Its error
+  is about 3 % of the noise power at a cell in white noise.
+- The chain in white noise is at the threshold of the code (mode 3: cells at about
+  0 dB Es/N0 at 1.75 dB SNR). There is no estimation loss to get back.
+- A real second pass has decisions in place of true cells and gains less. It also
+  needs the soft output of the LDPC decoder, which `decsat-fec` does not give out.
+- So the loss against the cell-fading limit in *Fading tests* is not the channel
+  estimate. It is the limited length of a group: a fade is a large part of the 4 s.
+  The fountain code helps there. A cell interleaver over more than one group is a
+  second way, and is not done.
+
+The amplitude of the channel estimate is 6 % low at 4 dB and 1 % high at 17 dB. A
+scalar correction from the true cells changes no result.
+
+The test code is not in the repository. `fading_sweep` now takes the channel name
+`awgn`, for the first-pass figures.
 
 ## Open items
 

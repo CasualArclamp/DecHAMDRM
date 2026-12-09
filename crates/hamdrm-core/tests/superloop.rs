@@ -415,15 +415,17 @@ fn fading_sweep() {
     let layout = Layout::new(m, Bandwidth::Wide);
     let groups = num("FADE_GROUPS", 30);
     for ch in list("FADE_CHANNELS", "good,moderate,poor,flat") {
-        let model = hf_channel(&ch).expect("a channel name");
+        // "awgn": white noise only.
+        let model = hf_channel(&ch);
+        assert!(model.is_some() || ch == "awgn", "a channel name");
         for mode in list("FADE_MODES", "0,1,3,5,6,8,10") {
             let mode: usize = mode.parse().unwrap();
             for snr in list("FADE_SNR", "0,3,6,9,12,15,18,21,24,27,30") {
                 let snr: f64 = snr.parse().unwrap();
                 let (sent, good, reported) =
-                    run_channel(layout, mode, groups, Some(snr), 11, Some(&model));
+                    run_channel(layout, mode, groups, Some(snr), 11, model.as_ref());
                 eprintln!(
-                    "FADE {ch} {m} mode {mode} {}: {snr:.0} dB → {good} of {sent} blocks, {reported} groups",
+                    "FADE {ch} {m} mode {mode} {}: {snr:.2} dB → {good} of {sent} blocks, {reported} groups",
                     hamdrm_super::LADDER[mode]
                 );
                 if good == sent {
