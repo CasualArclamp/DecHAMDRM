@@ -409,6 +409,9 @@ pub struct SuperTransmitter {
     test_count: usize,
 }
 
+/// Frames without data between the tune and the first group of a transmission.
+pub const LEAD_FRAMES: usize = 3;
+
 impl SuperTransmitter {
     /// `mode` is the index in `hamdrm_super::LADDER`. `None` for an unknown mode.
     pub fn new(layout: crate::params::Layout, mode: usize, label: &str) -> Option<Self> {
@@ -556,8 +559,69 @@ impl SuperTransmitter {
         self.tail_frame(out);
     }
 
+    /// The usual start of a transmission ([`Self::push_lead`]): one second of
+    /// tune and [`LEAD_FRAMES`] frames without data. Returns the samples added.
+    ///
+    /// Measured in white noise, mode 1 (QPSK 1/4), blocks of the first group
+    /// that decode: at −2 dB 0 of 24 without this start and 19 of 24 with it;
+    /// at −1 dB 7 and 24 of 24.
+    pub fn push_start(&mut self, out: &mut Vec<f32>) -> usize {
+        let before = out.len();
+        self.push_lead(self.lead_tune_symbols(), LEAD_FRAMES, out);
+        out.len() - before
+    }
+
+    /// OFDM symbol periods in one second.
+    fn lead_tune_symbols(&self) -> usize {
+        let mode = self.tx.config().msc.layout.mode;
+        (crate::params::SAMPLE_RATE as usize).div_ceil(mode.symbol_len())
+    }
+
+    /// The samples that [`Self::push_start`] adds.
+    pub fn start_samples(&self) -> usize {
+        let mode = self.tx.config().msc.layout.mode;
+        self.lead_tune_symbols() * mode.symbol_len() + LEAD_FRAMES * mode.frame_samples()
+    }
+
+    /// The start of a transmission: a short tune, then frames without data.
+    ///
+    /// - `tune_symbols` OFDM symbol periods of the three frequency pilots and
+    ///   nothing else (with the SuperTEST message, if that is on). The frequency
+    ///   search of a receiver finishes in this time.
+    /// - `frames` frames with pilots and FAC and no data, as the last frames of
+    ///   a group before the first one. A receiver finds the symbol and the
+    ///   frame timing on them, so it has the lock when the first group starts.
+    pub fn push_lead(&mut self, tune_symbols: usize, frames: usize, out: &mut Vec<f32>) {
+        let cfg = self.tx.config();
+        let depth = hamdrm_super::DEPTHS
+            .iter()
+            .position(|&d| d == self.enc.depth())
+            .unwrap_or(0) as u8;
+        let mut tune = crate::testcarrier::TuneSignal::new(
+            cfg.msc.layout,
+            self.enc.layout().mode as u8,
+            depth,
+            &cfg.label,
+            cfg.dc_freq,
+            cfg.rms,
+        );
+        tune.set_plain(!self.test);
+        for _ in 0..tune_symbols {
+            tune.push_symbol(out);
+        }
+        let group = self.enc.layout().frames;
+        for i in 0..frames {
+            self.idle_frame((group + i).saturating_sub(frames) % group, out);
+        }
+    }
+
     /// One frame without data (pilots, FAC, random QPSK cells).
     fn tail_frame(&mut self, out: &mut Vec<f32>) {
+        self.idle_frame(0, out);
+    }
+
+    /// One frame without data, as frame `frame` of a group.
+    fn idle_frame(&mut self, frame: usize, out: &mut Vec<f32>) {
         // Random QPSK cells: equal cells would add up to one large peak.
         let mut x: u32 = 0x1234_5678;
         let cells: Vec<Cplx> = (0..self.tx.msc_cells())
@@ -571,7 +635,7 @@ impl SuperTransmitter {
             })
             .collect();
         let ext = crate::fac::EXT_SUPER | self.enc.layout().mode as u8;
-        self.test_frame(0);
+        self.test_frame(frame);
         self.tx.push_cells(&cells, ext, out);
     }
 

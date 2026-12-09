@@ -1091,8 +1091,8 @@ Other changes of this date:
   of one symbol, so a step is smooth over a half symbol on each side. The
   sidebands stay in about 75 Hz of each tone (mode B). The centre of a symbol
   keeps its full value; the reader still gets all messages at 0 dB.
-- Not good: on a tune signal a FAC with errors can pass its CRC. The window
-  then shows "locked" and "waiting for the first group" for a short time.
+- On a tune signal the receiver now waits and starts no timing search (see
+  *Start of a transmission*), so there is no false lock.
 
 ### Callsign in the pilot message (2026-12-09)
 
@@ -1109,6 +1109,29 @@ Other changes of this date:
   character one time.
 - Tests: `test_carrier` (a transmission) and `test_tune` (the tune signal, to
   0 dB) get the complete callsign.
+
+### Start of a transmission: tune, then frames without data (2026-12-09)
+
+- Each SuperHAMDRM and SuperTEST transmission starts with one second of the
+  three frequency pilots alone, then 3 frames with pilots and FAC and no data,
+  then the first group (`SuperTransmitter::push_start`). In SuperTEST the tune
+  has the pilot message.
+- **The receiver waits on tones.** A tune before the data first made the result
+  worse: the timing search took a wrong lock on the tones. The tune reader now
+  compares the power between the tones with the power at the tones
+  (`TuneReader::fill`: 0.3 for a tune at 0 dB, 0.8 or more for OFDM). While it
+  sees tones alone, the receiver keeps the frequency and starts no timing
+  search. A plain TUNE thus gives no false lock now.
+- Measured (test `lead_in_sweep`, mode B, white noise, mode 1 = QPSK 1/4, blocks
+  of the first group that decode):
+
+  | SNR | no start | 1 s tune | 3 frames | 1 s tune + 3 frames |
+  |---|---|---|---|---|
+  | −2 dB | 0 of 24 | 0 of 24 | 3 of 24 | 19 of 24 |
+  | −1 dB | 7 of 24 | 22 of 24 | 17 of 24 | 24 of 24 |
+
+  At 0 dB and above all variants get the first group.
+- The start adds 2.2 s to a transmission in mode B.
 
 ## Open items
 

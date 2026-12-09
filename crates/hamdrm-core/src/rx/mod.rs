@@ -379,6 +379,8 @@ pub struct Receiver {
     guard_switch: Option<(Mode, u8)>,
     /// Reads the SuperTEST message of a TUNE signal while there is no lock.
     tune: crate::testcarrier::TuneReader,
+    /// The input is tones alone: the timing search waits.
+    tune_hold: bool,
     good_facs: usize,
     delayed_cnt: usize,
     delayed_done: bool,
@@ -436,6 +438,7 @@ impl Receiver {
             bad_facs: 0,
             guard_switch: None,
             tune: crate::testcarrier::TuneReader::new(),
+            tune_hold: false,
             good_facs: 0,
             delayed_cnt: DELAYED_TRACKING_FACS,
             delayed_done: false,
@@ -464,6 +467,11 @@ impl Receiver {
     /// The SuperTEST message that the tune reader has (`testcarrier::TuneReader`).
     pub fn tune_state(&self) -> Option<crate::testcarrier::TestState> {
         self.tune.state()
+    }
+
+    /// `testcarrier::TuneReader::fill` of the input.
+    pub fn tune_fill(&self) -> Real {
+        self.tune.fill()
     }
 
     pub fn status(&self) -> &RxStatus {
@@ -648,6 +656,21 @@ impl Receiver {
 
     /// Mix the DC carrier to 0 Hz and run time sync and the symbol chain.
     fn feed_baseband(&mut self, samples: &[Cplx]) {
+        // Three tones and no OFDM signal (a TUNE, or the tune at the start of a
+        // SuperHAMDRM transmission): the timing search gets a wrong result
+        // there, and the data then starts without a lock. Wait for the OFDM
+        // signal, with the frequency that the tones gave.
+        if self.state == RxState::Acquisition && self.tune.tones_only() {
+            if !self.tune_hold {
+                self.tune_hold = true;
+                self.resync();
+            }
+            return;
+        }
+        if self.tune_hold {
+            self.tune_hold = false;
+            self.timesync.restart(self.mode);
+        }
         // `samples` end at the input position `samples_in` (the resampler's ratio is
         // within 0.2 % of one, and its delay is the same for every receiver).
         let mut at = self.samples_in - samples.len() as i64;

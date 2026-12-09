@@ -123,6 +123,8 @@ enum Kind {
     Audio(Vec<f32>),
     /// SuperHAMDRM groups: for each source, the groups still to send.
     Super {
+        /// The tune and the frames without data at the start went out.
+        started: bool,
         tx: Box<SuperTransmitter>,
         queue: VecDeque<(BlockSource, usize)>,
         tail_sent: bool,
@@ -279,9 +281,10 @@ impl TxJob {
         // The interleaver ends a transmission with depth − 1 groups.
         let groups = sources.iter().map(|q| q.1).sum::<usize>() + sup.depth - 1;
         let group = tx.layout().frames * layout.mode.frame_samples();
-        let total = groups * group + layout.mode.frame_samples();
+        let total = tx.start_samples() + groups * group + layout.mode.frame_samples();
         Some(Self::new(
             Kind::Super {
+                started: false,
                 tx: Box::new(tx),
                 queue: sources.into_iter().filter(|q| q.1 > 0).collect(),
                 tail_sent: false,
@@ -456,7 +459,14 @@ impl TxJob {
                 tail_sent,
                 new_mode,
                 new_guard,
+                started,
             } => {
+                // A short tune and frames without data: a receiver has its
+                // lock when the first group starts.
+                if !*started {
+                    *started = true;
+                    tx.push_start(&mut self.buf);
+                }
                 if let Some(mode) = new_mode.take().filter(|_| !queue.is_empty()) {
                     let old = tx.group_bytes();
                     if tx.set_mode(mode, &mut self.buf) {

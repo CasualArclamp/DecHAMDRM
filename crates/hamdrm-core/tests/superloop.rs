@@ -764,6 +764,94 @@ fn test_tune() {
     assert!(run(noise).0.is_empty());
 }
 
+/// The start of a transmission (`SuperTransmitter::push_lead`): the blocks of the
+/// first group and of all groups, for some lengths of the tune and numbers of
+/// frames without data. `LEAD_MODES`, `LEAD_SNR`, `LEAD_SEEDS`, `LEAD_TEST`.
+#[test]
+#[ignore]
+fn lead_in_sweep() {
+    let list = |k: &str, d: &str| -> Vec<f64> {
+        std::env::var(k)
+            .unwrap_or_else(|_| d.to_string())
+            .split(',')
+            .filter_map(|v| v.parse().ok())
+            .collect()
+    };
+    let seeds = list("LEAD_SEEDS", "10")[0] as u64;
+    let test = std::env::var("LEAD_TEST").is_ok();
+    for mode in list("LEAD_MODES", "1,3") {
+        for snr in list("LEAD_SNR", "0,3") {
+            for (tune, frames) in [(0, 0), (38, 0), (0, 3), (19, 3), (38, 3), (38, 6)] {
+                let (mut first, mut all, mut sent_all) = (0, 0, 0);
+                for seed in 0..seeds {
+                    let mut rng = Rng::new(100 + seed);
+                    let layout = Layout::new(Mode::B, Bandwidth::Wide);
+                    let mut tx =
+                        SuperTransmitter::with_depth(layout, mode as usize, "TEST1", 350.0, 0.2, 1)
+                            .unwrap();
+                    tx.set_test(test);
+                    let block = tx.layout().modcod.payload_bytes();
+                    // Silence of a random length before the signal.
+                    let mut audio: Vec<f32> = vec![0.0; 24_000 + (rng.bytes(2)[0] as usize) * 80];
+                    tx.push_lead(tune, frames, &mut audio);
+                    let mut sent: Vec<Vec<Vec<u8>>> = Vec::new();
+                    for _ in 0..3 {
+                        let data = rng.bytes(tx.group_bytes());
+                        tx.push_group(&data, &mut audio);
+                        sent.push(data.chunks(block).map(<[u8]>::to_vec).collect());
+                    }
+                    tx.push_tail(&mut audio);
+                    audio.extend(std::iter::repeat_n(0.0, 48_000));
+                    let audio = impair(audio, Some(snr), 100 + seed, None, &mut rng);
+                    let mut rx = SuperReceiver::new(&ReceiverConfig::default());
+                    for chunk in audio.chunks(4800) {
+                        for ev in rx.push(chunk) {
+                            if let SuperEvent::Group(g) = ev {
+                                for b in g.blocks.into_iter().flatten() {
+                                    first += usize::from(sent[0].contains(&b));
+                                    all += usize::from(sent.iter().any(|s| s.contains(&b)));
+                                }
+                            }
+                        }
+                    }
+                    sent_all += sent[0].len();
+                }
+                eprintln!(
+                    "mode {mode} snr {snr:4.1} tune {tune:2} frames {frames}: first group {first}/{sent_all}, all {all}/{}",
+                    3 * sent_all
+                );
+            }
+        }
+    }
+}
+
+/// Prints `Receiver::tune_fill` for a tune, then an OFDM signal, with noise.
+#[test]
+#[ignore]
+fn tune_fill_trace() {
+    for snr in [-3.0, 0.0, 3.0, 20.0] {
+        for test in [false, true] {
+            let mut rng = Rng::new(5);
+            let layout = Layout::new(Mode::B, Bandwidth::Wide);
+            let mut tx = SuperTransmitter::with_depth(layout, 3, "TEST1", 350.0, 0.2, 1).unwrap();
+            tx.set_test(test);
+            let mut audio: Vec<f32> = vec![0.0; 48_000];
+            tx.push_lead(75, 0, &mut audio);
+            tx.push_group(&rng.bytes(tx.group_bytes()), &mut audio);
+            let audio = impair(audio, Some(snr), 5, None, &mut rng);
+            let mut rx = hamdrm_core::rx::Receiver::new(ReceiverConfig::default());
+            let mut line = format!("snr {snr:4.1} test {test}:");
+            for (i, chunk) in audio.chunks(4800).enumerate() {
+                rx.push(chunk);
+                if i < 50 {
+                    line += &format!(" {:.2}", rx.tune_fill());
+                }
+            }
+            eprintln!("{line}");
+        }
+    }
+}
+
 /// SuperTEST against the SNR: `TEST_MODES`, `TEST_SNR`, `TEST_CHANNELS` (awgn, good,
 /// poor ...), `TEST_GROUPS`. Prints the blocks with and without the carrier, and
 /// the messages.
