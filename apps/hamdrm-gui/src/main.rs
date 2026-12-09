@@ -88,6 +88,8 @@ struct App {
     more_blocks: usize,
     more_seen: Option<usize>,
     tuning: bool,
+    /// The transmit level that the engine has.
+    tx_db_sent: Option<f64>,
     show_settings: bool,
     jp2: Option<Jp2Window>,
     transcoder: transcode::Transcoder,
@@ -133,7 +135,7 @@ impl App {
             rs: p.rs,
             lead_in: p.lead_in,
             dc_freq: p.dc_freq,
-            rms: p.level * 10f64.powf(p.tx_db / 20.0),
+            rms: p.level,
         }
     }
 
@@ -467,12 +469,12 @@ impl App {
             plots::constellation(ui, "FAC", &self.view.chain.fac, side, 1.2);
             plots::constellation(ui, "MSC", &self.view.chain.msc, side, msc_range);
         });
-        // SuperTEST: the BPSK part of the 1475 Hz pilot. A plain pilot is one
+        // SuperTEST: the BPSK part of the two outer pilots. A plain pilot is one
         // cluster in the centre; the message carrier is two clusters at ±1.
         ui.horizontal(|ui| {
             plots::constellation(ui, "TEST", &self.view.chain.test, side, 2.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new("1475 Hz carrier").color(DIM));
+                ui.label(RichText::new("725 + 1850 Hz carriers").color(DIM));
                 match self.view.chain.test_state {
                     Some(t) => {
                         let m = usize::from(t.message.mode);
@@ -935,8 +937,8 @@ impl App {
             ui.selectable_value(&mut kind, 2, "SuperTEST")
                 .on_hover_text(
                     "A test: SuperHAMDRM with a slow BPSK message (mode, interleaver, ".to_string()
-                        + "group timing; 30 bits each 1.6 s) on the 1475 Hz pilot. The tone "
-                        + "of the pilot stays. See the TEST constellation.",
+                        + "group timing; 30 bits each 1.6 s) on the 725 and 1850 Hz pilots, and "
+                        + "a FAC in BPSK. The tones of the pilots stay. See the TEST constellation.",
                 );
             self.prefs.super_on = kind != 0;
             self.prefs.super_test = kind == 2;
@@ -1054,20 +1056,6 @@ impl App {
         if self.queue.is_empty() {
             ui.label(RichText::new("drop files here or add them").color(FAINT));
         }
-        ui.horizontal(|ui| {
-            ui.label("TX level");
-            ui.add_enabled(
-                !busy,
-                egui::Slider::new(&mut self.prefs.tx_db, -30.0..=0.0)
-                    .step_by(1.0)
-                    .suffix(" dB"),
-            )
-            .on_hover_text(
-                "The level of the transmit sound, below the RMS level of the settings. "
-                    .to_string()
-                    + "It applies to files, voice, Tune and TX to file, from the next start.",
-            );
-        });
         ui.horizontal(|ui| {
             if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() {
                 self.engine.send(Command::StopTx);
@@ -1230,6 +1218,25 @@ impl App {
             } else {
                 self.send_queue(None);
             }
+        }
+        // The level of the transmit sound: live, also during a transmission.
+        ui.horizontal(|ui| {
+            ui.label("TX level");
+            ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(60.0);
+            ui.add(
+                egui::Slider::new(&mut self.prefs.tx_db, -30.0..=0.0)
+                    .step_by(1.0)
+                    .suffix(" dB"),
+            )
+            .on_hover_text(
+                "The level of the transmit sound, below the RMS level of the settings. "
+                    .to_string()
+                    + "It changes at once, also during a transmission.",
+            );
+        });
+        if self.tx_db_sent != Some(self.prefs.tx_db) {
+            self.tx_db_sent = Some(self.prefs.tx_db);
+            self.engine.send(Command::TxLevel(self.prefs.tx_db));
         }
         // BSR requests
         if !self.view.bsrs.is_empty() {
@@ -1473,7 +1480,7 @@ impl App {
                 rs: p.rs,
                 lead_in: p.lead_in,
                 dc_freq: p.dc_freq,
-                rms: p.level * 10f64.powf(p.tx_db / 20.0),
+                rms: p.level,
             }
         };
         let mut open = true;
@@ -2226,6 +2233,7 @@ fn main() -> eframe::Result {
                 more_blocks: 0,
                 more_seen: None,
                 tuning: false,
+                tx_db_sent: None,
                 show_settings: false,
                 jp2: None,
                 transcoder: transcode::Transcoder::new(),

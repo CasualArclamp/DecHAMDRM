@@ -63,6 +63,9 @@ pub const CHAN_ROWS: usize = 64;
 pub(super) struct FrameEnd {
     /// Its FAC, `None` when the CRC failed.
     pub fac: Option<Fac>,
+    /// The FAC was a SuperTEST FAC in BPSK: the label, when it is complete. The
+    /// label characters in `fac` are empty then.
+    pub test_label: Option<Option<String>>,
     /// The FAC's equalised cells.
     pub fac_cells: Vec<EqCell>,
     /// Its MSC cells, when collected from symbol 0 on.
@@ -95,6 +98,7 @@ pub(super) struct SymbolChain {
     ofdm: OfdmDemod,
     frame: FrameSync,
     test: crate::testcarrier::TestCarrier,
+    test_fac: crate::testfac::TestFacAssembler,
     chanest: ChannelEstimator,
     cells: Vec<Cplx>,
     /// The most recent windows given to the channel estimator (samples, timing
@@ -137,6 +141,7 @@ impl SymbolChain {
                 f
             },
             test: crate::testcarrier::TestCarrier::new(&map),
+            test_fac: crate::testfac::TestFacAssembler::default(),
             chanest: ChannelEstimator::new(Arc::clone(&map)),
             cells: Vec::new(),
             recent: VecDeque::new(),
@@ -285,6 +290,7 @@ impl SymbolChain {
             self.msc_gap = true;
             self.recent.clear();
         }
+        self.chanest.fac_bpsk = self.test.active();
         let eq = self.chanest.process(&cells, fs.symbol, win.shift);
         self.cells = cells;
         self.remember(win, fs.symbol);
@@ -402,9 +408,31 @@ impl SymbolChain {
             self.msc_gap = true;
             return None;
         }
-        let mut bits = Vec::new();
-        self.fac_dec.decode(&self.fac_cells, &mut bits);
-        let fac = Fac::decode(&bits);
+        // SuperTEST: while the message on the pilots is found, the FAC is in BPSK.
+        let mut test_label = None;
+        let fac = if self.test.active() {
+            crate::testfac::TestFac::decode(&self.fac_cells).map(|t| {
+                self.test_fac.push(&t);
+                test_label = Some(self.test_fac.label());
+                Fac {
+                    frame: t.index % 3,
+                    bandwidth: t.bandwidth,
+                    interleave: crate::params::Interleave::Short,
+                    qam: crate::params::Qam::Qam4,
+                    protection: 0,
+                    service: crate::fac::Service::Data { packet_id: 0 },
+                    label: [0; 3],
+                    ext: self
+                        .test_fac
+                        .mode
+                        .map_or(0, |(m, _)| crate::fac::EXT_SUPER | m),
+                }
+            })
+        } else {
+            let mut bits = Vec::new();
+            self.fac_dec.decode(&self.fac_cells, &mut bits);
+            Fac::decode(&bits)
+        };
         let fac_cells = self.fac_cells.clone();
         self.fac_cells.clear();
         let msc = (self.msc_collecting && self.msc_cells.len() == map.msc_cells_per_frame)
@@ -418,6 +446,7 @@ impl SymbolChain {
         self.msc_collecting = false;
         Some(FrameEnd {
             fac,
+            test_label,
             fac_cells,
             msc,
             msc_chan: std::mem::take(&mut self.msc_chan),

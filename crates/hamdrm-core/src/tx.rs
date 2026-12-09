@@ -82,11 +82,16 @@ pub struct Transmitter {
     phase: Real,
     gain: Real,
     work: Vec<Cplx>,
-    /// SuperTEST: the BPSK symbols (±1) for the middle frequency pilot of the next
-    /// OFDM symbols; empty: a plain pilot.
+    /// SuperTEST: the BPSK symbols (±1) for the two outer frequency pilots of the
+    /// next OFDM symbols; empty: plain pilots.
     test_symbols: std::collections::VecDeque<i8>,
-    /// The carrier number of that pilot.
-    test_k: i32,
+    /// SuperTEST: the FAC is in BPSK (`crate::testfac`), with this mode and
+    /// interleaver depth code.
+    test_fac: Option<(u8, u8)>,
+    /// Frame in the cycle of the BPSK FAC.
+    test_index: u8,
+    /// The carrier numbers of those pilots.
+    test_k: [i32; 2],
     /// The cells of the symbol in work, before the clip.
     cells: Vec<Cplx>,
     /// For each FFT bin of the symbol in work: 0 = no carrier, 1 = MSC cell (takes
@@ -115,7 +120,9 @@ impl Transmitter {
             cells: vec![Cplx::new(0.0, 0.0); n],
             bin_kind: vec![0; n],
             test_symbols: std::collections::VecDeque::new(),
-            test_k: i32::from(crate::tables::freq_pilots(map.mode())[1].0),
+            test_fac: None,
+            test_index: 0,
+            test_k: crate::testcarrier::test_carriers(map.mode()),
             map,
             cfg,
         }
@@ -125,6 +132,12 @@ impl Transmitter {
     /// the next OFDM symbols (`crate::testcarrier`).
     pub fn push_test_symbols(&mut self, symbols: &[i8]) {
         self.test_symbols.extend(symbols);
+    }
+
+    /// SuperTEST: send the FAC in BPSK with this SuperHAMDRM mode and interleaver
+    /// depth code (`crate::testfac`); `None`: the HamDRM FAC.
+    pub fn set_test_fac(&mut self, mode_depth: Option<(u8, u8)>) {
+        self.test_fac = mode_depth;
     }
 
     /// OFDM symbols in a frame.
@@ -257,6 +270,20 @@ impl Transmitter {
         };
         let mut fac_cells = Vec::new();
         self.fac_enc.encode(&fac.encode(), &mut fac_cells);
+        if let Some((mode, depth)) = self.test_fac {
+            let index = self.test_index;
+            self.test_index = (index + 1) % crate::testfac::CYCLE;
+            fac_cells = crate::testfac::TestFac {
+                index,
+                bandwidth: self.cfg.msc.layout.bandwidth,
+                payload: match self.cfg.label.as_bytes().get(usize::from(index)) {
+                    _ if index == 9 => crate::testfac::TestFac::mode_payload(mode, depth),
+                    Some(c) => c & 127,
+                    None => 0,
+                },
+            }
+            .encode();
+        }
 
         let (mut mi, mut fi) = (0, 0);
         let mode = self.map.mode();
@@ -285,7 +312,9 @@ impl Transmitter {
                 let k = self.map.carrier_index(c);
                 // SuperTEST: the tone stays, the BPSK symbol is at 90° to it.
                 let v = match test {
-                    Some(a) if k == self.test_k => v * Cplx::new(1.0, Real::from(a)),
+                    Some(a) if self.test_k.contains(&k) => {
+                        v * Cplx::new(1.0, Real::from(a) * crate::testcarrier::level())
+                    }
                     _ => v,
                 };
                 let bin = k.rem_euclid(n as i32) as usize;
@@ -462,6 +491,12 @@ impl SuperTransmitter {
     /// and group timing on the middle frequency pilot.
     pub fn set_test(&mut self, on: bool) {
         self.test = on;
+        let mode = self.enc.layout().mode as u8;
+        let depth = hamdrm_super::DEPTHS
+            .iter()
+            .position(|&d| d == self.enc.depth())
+            .unwrap_or(0) as u8;
+        self.tx.set_test_fac(on.then_some((mode, depth)));
     }
 
     /// Before frame `frame` of a group: start a test message if the last one is

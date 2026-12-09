@@ -129,6 +129,9 @@ pub enum Command {
     /// The next transmission that a command starts goes into this WAV file (48 kHz,
     /// mono, 16 bit) and not to the sound output. Nothing is keyed.
     ToFile(PathBuf),
+    /// The level of the transmit sound, dB (0 or less). It applies at once, also
+    /// to a transmission in progress.
+    TxLevel(f64),
     StopTx,
     /// Change the input (restarts the receiver).
     SetInput(Input),
@@ -427,6 +430,8 @@ struct Worker {
     last_signal: Option<(f64, Instant)>,
     /// The next transmission goes into this WAV file.
     to_file: Option<PathBuf>,
+    /// Factor for the transmit sound ([`Command::TxLevel`]).
+    tx_gain: f32,
     /// Transmit waterfall rows that wait for their sound, with the time to show.
     tx_rows: VecDeque<(Instant, Vec<f32>)>,
     /// When the first samples of this transmission went to the output.
@@ -482,6 +487,7 @@ impl Worker {
                 .map_or(0, |d| d.subsec_millis() as u8),
             last_signal: None,
             to_file: None,
+            tx_gain: 1.0,
             tx_rows: VecDeque::new(),
             tx_clock: None,
             tx_written: 0,
@@ -799,6 +805,7 @@ impl Worker {
                 }
             }
             Command::ToFile(path) => self.to_file = Some(path),
+            Command::TxLevel(db) => self.tx_gain = 10f32.powf(db.clamp(-60.0, 0.0) as f32 / 20.0),
             Command::StopTx => self.stop_tx(),
             Command::Voice(true, s, kind) => self.start_voice(s, kind),
             Command::Voice(false, ..) => {
@@ -1113,6 +1120,7 @@ impl Worker {
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
+        let gain = self.tx_gain;
         let result = (|| -> Result<usize, hound::Error> {
             let mut w = hound::WavWriter::create(path, spec)?;
             let mut n = 0;
@@ -1123,7 +1131,7 @@ impl Worker {
                 }
                 n += block.len();
                 for v in block {
-                    w.write_sample((v.clamp(-1.0, 1.0) * 32767.0).round() as i16)?;
+                    w.write_sample(((v * gain).clamp(-1.0, 1.0) * 32767.0).round() as i16)?;
                 }
             }
             w.finalize()?;
@@ -1192,6 +1200,9 @@ impl Worker {
                         self.tx_rows.push_back((due, row));
                     }
                     self.tx_written += block.len();
+                    // The waterfall shows the signal before the level control.
+                    let gain = self.tx_gain;
+                    let block: Vec<f32> = block.iter().map(|v| v * gain).collect();
                     let _ = o.write(&block);
                 }
                 // No output: pace the waterfall at real time.

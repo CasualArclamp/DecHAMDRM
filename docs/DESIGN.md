@@ -933,80 +933,82 @@ with mode 3 depth 4, mode 10 depth 2 and mode 0 depth 2.
 
 Not checked: a radio path, and the moderate channel with fine SNR steps.
 
-### SuperTEST: a message on the 1475 Hz pilot (2026-12-09)
+### SuperTEST: pilot message and BPSK FAC (2026-12-09)
 
-A test of Rory's idea: one of the three frequency pilots carries slow BPSK data,
-as the TPS carriers of DVB-T do (`hamdrm_core::testcarrier`). The window has the
-transmit choice *SuperTEST* and a third constellation, *TEST*.
+A test of Rory's ideas: slow BPSK data on frequency pilots, as the TPS carriers
+of DVB-T, and a FAC in BPSK. The window has the transmit choice *SuperTEST* and
+a third constellation, *TEST*. Only DecHAMDRM reads these signals.
 
-- **The carrier** is the middle frequency pilot (1125 Hz above the DC carrier,
-  1475 Hz in the audio).
-- **The tone stays.** The frequency search (ours and that of EasyDRF, which we
+**The message on the pilots** (`hamdrm_core::testcarrier`)
+
+- **The carriers** are the first and the last frequency pilot (725 Hz and
+  1850 Hz in the audio). The middle one (1475 Hz) stays a plain tone. The two
+  carriers have the same symbol; the receiver adds them.
+- **The tones stay.** The frequency search (ours and that of EasyDRF, which we
   ported) needs three tones of about the same power, so pure BPSK is not possible
-  there. The pilot cell P becomes P·(1 + j·a), a = ±1: the tone as before, and the
-  BPSK symbol at 90° to it with the same power.
+  there. The pilot cell P becomes P·(1 + j·0.7·a), a = ±1: the tone as before,
+  and the BPSK symbol at 90° to it with half the power of the tone.
+- **The power of the BPSK part comes out of the data cells.** With the full
+  power of the tone, the blocks needed about 0.3 dB more. With half the power
+  the cost is about 0.1 dB.
 - **One bit is two OFDM symbols** in Manchester code, so the BPSK part has no
   mean: 18.75 bit/s with the HamDRM guard of modes A and B.
 - **A message is 30 bits** (1.6 s): Barker code of 13 bits, mode (4 bits),
   interleaver depth (2 bits), the frame of the group in which the message starts
   (6 bits), CRC-5.
-- **The receiver** uses the mean of the last 8 symbols of the carrier as the phase
-  reference. It needs no channel estimate and no frame synchronisation, only the
-  OFDM symbols. It accepts the carrier after two messages in a row that agree.
-  Then it takes the BPSK part out of the cell, so the channel estimator gets a
-  plain pilot.
+- **The receiver** uses the mean of the last 8 symbols of each carrier as the
+  phase reference. It needs no channel estimate and no frame synchronisation.
+  When it has the message, it takes the BPSK part out of the cells, so the
+  stages after it get plain pilots.
+- **The message finds the groups** (`GroupDecoder::sync`,
+  `SuperReceiver::test_lock`): it gives the mode, the interleaver depth and the
+  place of a frame in the group. It replaces a group lock at another place only
+  after a bad header.
 
-Measured with `test_carrier_sweep` (mode B, 2.5 kHz, white noise): good messages
-of those expected.
+**The FAC in BPSK** (`hamdrm_core::testfac`)
 
-| SNR | Messages good | Mode 0 blocks | Mode 3 blocks |
-|---|---|---|---|
-| -4 dB and below | carrier not found (mode 0); 2 of 6 (mode 3) | none | none |
-| -3 dB | 51 % | all | none |
-| -2 dB | 63 % | all | none |
-| 0 dB | 86 % | all | none |
-| 2 dB | 97 % | all | all |
-| 4 dB | 100 % | all | all |
+- BPSK in the 45 FAC cells has room for 45 coded bits, and the HamDRM FAC has
+  48 bits. So the block is smaller: 20 bits in a linear (45, 20) code.
+- Content: frame in a cycle of 10 (4 bits), spectrum occupancy (1 bit), 7 bits
+  (frames 0 to 8: one character of the label; frame 9: mode and interleaver
+  depth), CRC-8.
+- The decoder compares the cells with all 2²⁰ code words.
+- The gain comes from the smaller block and this decoder. BPSK as such gives
+  nothing (a 4-QAM cell is two BPSK cells), and a rotation by π/4 gives nothing
+  in OFDM. The cells are ±1 on the real axis.
+- The receiver reads the BPSK FAC only while it has the message on the pilots.
+  Thus the first FACs of a transmission (about 3 s) are lost.
 
-- The blocks decode the same with and without the message (white noise, and the
-  good and poor HF channels: 13/20 against 13/20, 12/20 against 13/20, 20/20
-  against 20/20).
-- On the HF channels the message is good in 55 to 85 % of the cases at 4 and 8 dB:
-  a fade on this one carrier takes it away.
-- The group header tells the mode at a lower SNR than this message (mode 0
-  decodes all blocks at -3 dB, where half of the messages fail).
-- The message does not move the limit of the lock: the receiver reads it only
-  when it has the OFDM symbols.
+**Measured** with `test_carrier_sweep` (mode B, 2.5 kHz, white noise, 30 groups):
 
-**The message finds the groups** (`GroupDecoder::sync`, `SuperReceiver::test_lock`).
-A message that ends with a frame gives the mode, the interleaver depth and the
-place of that frame in the group. Without a group lock this makes one. It
-replaces a lock at another place only after a bad header.
+| Mode | SNR | Blocks, SuperTEST | Blocks, SuperHAMDRM | Messages | FAC BPSK | FAC 4-QAM |
+|---|---|---|---|---|---|---|
+| 1 | -2.5 dB | 0/30 | 1/30 | 22 % | 63 % | 0 % |
+| 1 | -2.0 dB | 16/30 | 27/30 | 44 % | 70 % | 1 % |
+| 1 | -1.5 dB | 24/30 | 28/30 | 48 % | 80 % | 1 % |
+| 1 | -1.0 dB | 28/30 | 30/30 | 67 % | 86 % | 1 % |
+| 1 | 0 dB | 30/30 | 30/30 | 77 % | 96 % | 4 % |
+| 1 | 2 dB | 30/30 | 30/30 | 99 % | 98 % | 45 % |
+| 3 | 2 dB | 30/30 | 30/30 | 98 % | 98 % | 44 % |
+| 3 | 4 dB | 30/30 | 30/30 | 100 % | 98 % | 94 % |
 
-Measured with the message lock, with the carrier only, and without the carrier
-(white noise, 30 groups):
+- The BPSK FAC works about 5 dB lower than the 4-QAM FAC. The 2 % that it does
+  not reach are the FACs at the start.
+- The message lock changes no block count: the group header locks at a lower
+  SNR than the message.
+- The slowest modes lose 0.2 to 0.3 dB at their limit.
+- HF channels, mode 3: blocks 13/20 against 13/20 (good, 4 dB), 12/20 against
+  13/20 (poor, 4 dB), equal at 8 dB. Messages 59 to 95 %. BPSK FAC 89 to 96 %,
+  4-QAM FAC 48 to 86 %.
 
-| Mode | SNR | Message lock | Carrier only | No carrier |
-|---|---|---|---|---|
-| 1 | -2.0 dB | 14/30 | 14/30 | 27/30 |
-| 1 | -1.5 dB | 24/30 | 24/30 | 28/30 |
-| 1 | -1.0 dB | 28/30 | 28/30 | 30/30 |
-| 3 | 1.5 dB | 0/30 | 0/30 | 2/30 |
-| 3 | 2.0 dB | 30/30 | 30/30 | 30/30 |
+Limits: the tones must be continuous (a guard interval that gives a phase step
+at each frame start is not possible). Not checked: mode E, a radio path, and
+EasyDRF, EasyPal and QSSTV with this signal.
 
-- The message lock changes no result. In clean signals it makes the lock before
-  the first header (the tests count it). Near the limit the header locks first,
-  because the header works at a lower SNR than the message.
-- The carrier costs about 0.5 dB at the limit of the slowest modes. There the
-  receiver does not find the message in all cases, and then the BPSK part is an
-  error on a pilot. This cost is not present 1 dB above the limit.
-
-The window has a *TX level* slider (0 to -30 dB below the RMS level of the
-settings; it applies from the next start of a transmission).
-
-Not checked: EasyDRF, EasyPal and QSSTV with this signal (the carrier has 3 dB more
-power than the other two pilots, and its cells have an error for a receiver that
-uses them as pilots).
+**TX level.** The window has a *TX level* slider below the TX button (0 to
+-30 dB). The engine applies it to the sound at the output (`Command::TxLevel`),
+so it also changes a transmission in progress; the sound that is in the output
+buffer (up to 1.5 s) keeps the old level.
 
 ## Open items
 

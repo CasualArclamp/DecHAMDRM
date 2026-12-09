@@ -15,6 +15,7 @@ pub mod params;
 pub mod rx;
 pub mod tables;
 pub mod testcarrier;
+pub mod testfac;
 pub mod tx;
 pub mod wftext;
 

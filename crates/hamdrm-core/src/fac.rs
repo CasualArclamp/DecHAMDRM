@@ -243,7 +243,7 @@ impl Fac {
 
 /// DRM CRC-8 (x⁸+x⁴+x³+x²+1, preset ones, inverted) over a bit stream whose length is
 /// a multiple of 8 (EasyDRF `CRC.cpp`).
-fn crc8(bits: &[u8]) -> u8 {
+pub(crate) fn crc8(bits: &[u8]) -> u8 {
     let mut c = Crc::crc8();
     for &b in bits {
         c.add_bit(b != 0);

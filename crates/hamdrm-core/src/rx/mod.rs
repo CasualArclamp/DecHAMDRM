@@ -759,6 +759,7 @@ impl Receiver {
     fn on_frame_end(&mut self, fe: FrameEnd, time_s: Real) {
         let FrameEnd {
             fac,
+            test_label,
             fac_cells,
             msc,
             msc_chan,
@@ -784,8 +785,14 @@ impl Receiver {
             Some(f) => {
                 self.status.fac_ok += 1;
                 self.on_good_fac();
-                self.labels.push(&f);
-                let label = self.labels.label();
+                let label = match test_label {
+                    // A SuperTEST FAC has its own label.
+                    Some(l) => l,
+                    None => {
+                        self.labels.push(&f);
+                        self.labels.label()
+                    }
+                };
                 if label.is_some() {
                     self.status.label.clone_from(&label);
                 }

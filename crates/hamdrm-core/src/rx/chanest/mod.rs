@@ -108,6 +108,8 @@ pub struct ChannelEstimator {
     lam_fast: Real,
     lam_msc: Real,
     snr_fac_corr: Real,
+    /// SuperTEST: the FAC cells are BPSK (±1 on the real axis), not 4-QAM.
+    pub fac_bpsk: bool,
     snr_pil_corr: Real,
     sys_to_nom_bw: Real,
     // MSC quality.
@@ -168,6 +170,7 @@ impl ChannelEstimator {
             lam_fast: iir1_lambda(TICONST_SNREST_FAST, sym_rate),
             lam_msc: iir1_lambda(TICONST_SNREST_MSC, sym_rate),
             snr_fac_corr: map.avg_power_per_symbol / n_car as Real,
+            fac_bpsk: false,
             snr_pil_corr: map.avg_scattered_pilot_power * n_car as Real / map.avg_power_per_symbol,
             sys_to_nom_bw: sys_bw / nom_bw,
             msc_mapping: None,
@@ -339,8 +342,13 @@ impl ChannelEstimator {
 
     fn update_quality(&mut self, map: &CellMap, cells: &[EqCell], s: usize) {
         let row = map.symbol_cells(s);
+        let bpsk = self.fac_bpsk;
         let min_dist4 = |c: Cplx| -> Real {
-            nearest_err(c.re, &QAM4).powi(2) + nearest_err(c.im, &QAM4).powi(2)
+            if bpsk {
+                (c.re.abs() - 1.0).powi(2) + c.im * c.im
+            } else {
+                nearest_err(c.re, &QAM4).powi(2) + nearest_err(c.im, &QAM4).powi(2)
+            }
         };
 
         // SNR from FAC decisions.

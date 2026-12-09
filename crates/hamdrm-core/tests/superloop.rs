@@ -507,6 +507,7 @@ fn test_carrier_run(
     usize,
     Option<hamdrm_core::testcarrier::TestState>,
     usize,
+    (usize, usize),
 ) {
     let mut rng = Rng::new(seed);
     let layout = Layout::new(Mode::B, Bandwidth::Wide);
@@ -538,19 +539,27 @@ fn test_carrier_run(
     rx.test_lock = lock;
     let mut good = 0;
     let mut state = None;
+    let mut fac = (0, 0);
     for (i, chunk) in audio.chunks(4800).enumerate() {
         for ev in rx.push(chunk) {
-            if let SuperEvent::Group(g) = ev {
-                for b in g.blocks.into_iter().flatten() {
-                    good += usize::from(sent.contains(&b));
+            match ev {
+                SuperEvent::Group(g) => {
+                    for b in g.blocks.into_iter().flatten() {
+                        good += usize::from(sent.contains(&b));
+                    }
                 }
+                SuperEvent::Rx(hamdrm_core::rx::ReceiverEvent::Fac { .. }) => {
+                    fac = (fac.0 + 1, fac.1 + 1);
+                }
+                SuperEvent::Rx(hamdrm_core::rx::ReceiverEvent::FacError) => fac.1 += 1,
+                _ => {}
             }
         }
         if i * 4800 < end {
             state = rx.receiver().visuals().chain.test_state.or(state);
         }
     }
-    (good, sent.len(), state, rx.test_locks())
+    (good, sent.len(), state, rx.test_locks(), fac)
 }
 
 /// SuperTEST: the receiver finds the message carrier, reads mode and depth, and
@@ -558,8 +567,10 @@ fn test_carrier_run(
 #[test]
 fn test_carrier() {
     for (mode, depth) in [(3, 2), (10, 1)] {
-        let (good, sent, state, locks) =
+        let (good, sent, state, locks, fac) =
             test_carrier_run(mode, depth, true, true, 4, None, 3, None);
+        eprintln!("FAC {fac:?}");
+        assert!(fac.0 * 10 >= fac.1 * 8, "FAC {fac:?}");
         let state = state.expect("the test carrier");
         eprintln!("mode {mode}: {good}/{sent} blocks, {state:?}, {locks} locks");
         assert_eq!(good, sent, "mode {mode}");
@@ -570,12 +581,9 @@ fn test_carrier() {
             hamdrm_super::DEPTHS[usize::from(state.message.depth)],
             depth
         );
-        assert!(
-            state.good >= 8 && state.good + 1 >= state.expected,
-            "{state:?}"
-        );
+        assert!(state.good >= 8 && state.good == state.expected, "{state:?}");
     }
-    let (good, sent, state, locks) = test_carrier_run(3, 1, false, true, 3, None, 3, None);
+    let (good, sent, state, locks, _) = test_carrier_run(3, 1, false, true, 3, None, 3, None);
     assert_eq!((good, sent, state, locks), (sent, sent, None, 0));
 }
 
@@ -602,15 +610,19 @@ fn test_carrier_sweep() {
                 let run = |carrier, lock| {
                     test_carrier_run(mode, 1, carrier, lock, groups, Some(snr), 5, model.as_ref())
                 };
-                let (g2, n, state, locks) = run(true, true);
+                let (g2, n, state, locks, f2) = run(true, true);
                 let (g1, ..) = run(true, false);
-                let (g0, ..) = run(false, false);
+                let (g0, _, _, _, f0) = run(false, false);
                 println!(
-                    "TESTC {ch} mode {mode:2} {snr:5.1} dB: blocks {g2}/{n} with the message lock ({locks} locks), {g1}/{n} with the carrier only, {g0}/{n} without; messages {}",
+                    "TESTC {ch} mode {mode:2} {snr:5.1} dB: blocks {g2}/{n} with the message lock ({locks} locks), {g1}/{n} with the carrier only, {g0}/{n} without; messages {}; FAC BPSK {}/{}, 4-QAM {}/{}",
                     state.map_or("carrier not found".to_string(), |s| format!(
                         "{}/{} mode {}",
                         s.good, s.expected, s.message.mode
                     )),
+                    f2.0,
+                    f2.1,
+                    f0.0,
+                    f0.1,
                 );
             }
         }

@@ -1,12 +1,16 @@
-//! SuperTEST: a slow signalling message on the middle frequency pilot (1125 Hz above
-//! the DC carrier, 1475 Hz in the audio). A test of the idea of a DVB-T TPS carrier
-//! for HamDRM; our own design.
+//! SuperTEST: a slow signalling message on two of the three frequency pilots: the
+//! first (375 Hz above the DC carrier, 725 Hz in the audio) and the last (1500 Hz
+//! above, 1850 Hz in the audio). The middle one (1475 Hz) stays a plain tone. A
+//! test of the idea of the TPS carriers of DVB-T for HamDRM; our own design.
 //!
 //! The three frequency pilots are continuous tones. The frequency search of all
-//! HamDRM receivers needs three tones of about the same power, so the tone stays:
-//! the pilot cell P of each OFDM symbol becomes P·(1 + j·a), a = ±1. The in-phase
-//! part is the tone as before; the BPSK symbol a is at 90° to it with the same
-//! power (a carrier with a residual tone, as in deep-space telemetry).
+//! HamDRM receivers needs three tones of about the same power, so the tones stay:
+//! the pilot cell P of each OFDM symbol becomes P·(1 + j·0.7·a), a = ±1. The in-phase
+//! part is the tone as before; the BPSK symbol a is at 90° to it with half the
+//! power of the tone ([`level`]; a carrier with a residual tone, as in deep-space
+//! telemetry). The two
+//! carriers have the same symbol: the receiver adds them, which gives 3 dB in
+//! noise and a second chance when one of them is in a fade.
 //!
 //! One bit is two OFDM symbols in Manchester code: bit 0 is (+1, −1), bit 1 is
 //! (−1, +1). The BPSK part then has no mean, so a receiver that takes the cell as
@@ -24,9 +28,11 @@
 //! | 6 | the frame of the group in which this message starts |
 //! | 5 | CRC-5 (x⁵ + x² + 1) of the 12 bits before it |
 //!
-//! The receiver ([`TestCarrier`]) uses the tone of the carrier itself as the phase
+//! The receiver ([`TestCarrier`]) uses the tone of each carrier as its phase
 //! reference (the mean of the last symbols), so it reads the message without the
-//! channel estimate and without frame synchronisation.
+//! channel estimate and without frame synchronisation. The tones must be
+//! continuous for that: with a guard interval that gives a phase step at each
+//! frame start (see `cellmap`), the reference is wrong for some symbols.
 
 use crate::cellmap::CellMap;
 use crate::{Cplx, Real};
@@ -42,6 +48,12 @@ const BARKER: [u8; 13] = [1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1];
 const REF_SYMBOLS: usize = 8;
 /// Expected messages in a row that did not come before the carrier counts as gone.
 const MISSES: usize = 5;
+/// The amplitude of the BPSK part, in units of the tone: half the power of the
+/// tone. The power comes out of the data cells (the transmit level is fixed):
+/// with the full power of the tone, the blocks needed about 0.3 dB more.
+pub const fn level() -> Real {
+    std::f64::consts::FRAC_1_SQRT_2
+}
 /// Points kept for the constellation plot.
 const POINTS: usize = 240;
 
@@ -131,21 +143,29 @@ pub struct TestState {
     pub age_symbols: usize,
 }
 
-/// Reads the test carrier from the demodulated OFDM symbols.
-pub struct TestCarrier {
-    /// Carrier offset (index in the symbol's cells) and its number k.
+/// One of the two carriers of the message.
+struct Carrier {
+    /// Offset in the symbol's cells, and the carrier number k.
     c: usize,
     k: Real,
-    n: Real,
     /// Phase advance of the tone from one symbol to the next (see `FrameSync`).
     step: Cplx,
     /// Rotation of the present symbol against the first one.
     phase: Cplx,
     /// The last cells with the rotation removed, newest at the back.
     recent: VecDeque<Cplx>,
+}
+
+/// Reads the test message from the demodulated OFDM symbols.
+pub struct TestCarrier {
+    carriers: Vec<Carrier>,
+    n: Real,
     /// For each of the last symbols: the BPSK part, in units of the tone.
     soft: VecDeque<Real>,
     points: VecDeque<Cplx>,
+    /// Mean of Im² − (Re − 1)² of the points: 1 with the BPSK part, 0 for plain
+    /// pilots.
+    presence: Real,
     /// A message with a good CRC that still needs a second one to confirm it, and
     /// the symbols since it.
     candidate: Option<(TestMessage, usize)>,
@@ -158,19 +178,26 @@ pub struct TestCarrier {
 impl TestCarrier {
     pub fn new(map: &CellMap) -> Self {
         let mode = map.mode();
-        // The middle one of the three frequency pilots.
-        let k = i32::from(crate::tables::freq_pilots(mode)[1].0);
         let n = mode.fft_size() as Real;
-        let turns = Real::from(k) * mode.guard_len() as Real / n;
+        let carriers = test_carriers(mode)
+            .into_iter()
+            .map(|k| {
+                let turns = Real::from(k) * mode.guard_len() as Real / n;
+                Carrier {
+                    c: (k - map.kmin) as usize,
+                    k: Real::from(k),
+                    step: Cplx::from_polar(1.0, 2.0 * PI * turns.fract()),
+                    phase: Cplx::new(1.0, 0.0),
+                    recent: VecDeque::new(),
+                }
+            })
+            .collect();
         TestCarrier {
-            c: (k - map.kmin) as usize,
-            k: Real::from(k),
+            carriers,
             n,
-            step: Cplx::from_polar(1.0, 2.0 * PI * turns.fract()),
-            phase: Cplx::new(1.0, 0.0),
-            recent: VecDeque::new(),
             soft: VecDeque::new(),
             points: VecDeque::new(),
+            presence: 0.0,
             candidate: None,
             next: None,
             misses: 0,
@@ -178,7 +205,7 @@ impl TestCarrier {
         }
     }
 
-    /// The carrier is found (two messages in a row agreed).
+    /// The message is found.
     pub fn active(&self) -> bool {
         self.next.is_some()
     }
@@ -187,48 +214,79 @@ impl TestCarrier {
         self.state.filter(|_| self.active())
     }
 
-    /// The BPSK part of the last symbols, as points at ±1 on the real axis (the
-    /// tone is removed); the imaginary part is the error of the tone.
+    /// The BPSK part of the last symbols (the two carriers added), as points at ±1
+    /// on the real axis (the tone is removed); the imaginary part is the error of
+    /// the tone.
     pub fn points(&self) -> Vec<Cplx> {
         self.points.iter().copied().collect()
     }
 
     /// One OFDM symbol (`cells` as demodulated, `shift` its timing shift). While
-    /// the carrier is found, the BPSK part is removed from the cell, so the stages
-    /// after this one get a plain pilot. Returns a message when one ends here.
+    /// the message is found, the BPSK part is removed from the two cells, so the
+    /// stages after this one get plain pilots. Returns a message when one ends
+    /// here.
     pub fn process(&mut self, cells: &mut [Cplx], shift: i64) -> Option<TestMessage> {
-        let r = *cells.get(self.c)?;
-        // The tone turns by `step` each symbol, and with the symbol window.
-        self.phase *= self.step * Cplx::from_polar(1.0, 2.0 * PI * self.k * shift as Real / self.n);
-        self.phase /= self.phase.norm();
-        let u = r * self.phase.conj();
-        let reference = if self.recent.len() == REF_SYMBOLS {
-            self.recent.iter().sum::<Cplx>() / REF_SYMBOLS as Real
-        } else {
-            Cplx::new(0.0, 0.0)
-        };
-        self.recent.push_back(u);
-        while self.recent.len() > REF_SYMBOLS {
-            self.recent.pop_front();
+        if self.carriers.iter().any(|c| c.c >= cells.len()) {
+            return None;
         }
-        // z = 1 + j·a for a clean test carrier, 1 for a plain pilot.
-        let z = if reference.norm_sqr() > 0.0 {
-            u / reference
+        // Each carrier has its own reference (the mean of its last symbols); the
+        // two add with the weights of a maximum ratio combiner.
+        let (mut num, mut den) = (Cplx::new(0.0, 0.0), 0.0);
+        let mut refs = [Cplx::new(0.0, 0.0); 2];
+        for (car, reference) in self.carriers.iter_mut().zip(&mut refs) {
+            // The tone turns by `step` each symbol, and with the symbol window.
+            car.phase *=
+                car.step * Cplx::from_polar(1.0, 2.0 * PI * car.k * shift as Real / self.n);
+            car.phase /= car.phase.norm();
+            let u = cells[car.c] * car.phase.conj();
+            if car.recent.len() == REF_SYMBOLS {
+                *reference = car.recent.iter().sum::<Cplx>() / REF_SYMBOLS as Real;
+            }
+            car.recent.push_back(u);
+            while car.recent.len() > REF_SYMBOLS {
+                car.recent.pop_front();
+            }
+            num += u * reference.conj();
+            den += reference.norm_sqr();
+        }
+        // z = 1 + j·a with the message, 1 for plain pilots.
+        let z = if den > 0.0 {
+            num / den
         } else {
             Cplx::new(1.0, 0.0)
         };
-        self.soft.push_back(z.im);
+        let beta = level();
+        self.soft.push_back(z.im / beta);
         while self.soft.len() > MSG_SYMBOLS {
             self.soft.pop_front();
         }
-        self.points.push_back(Cplx::new(z.im, z.re - 1.0));
+        self.points.push_back(Cplx::new(z.im, z.re - 1.0) / beta);
         while self.points.len() > POINTS {
             self.points.pop_front();
         }
-        if self.active() {
-            // Take the BPSK part away: the cell is a plain pilot again.
-            let a = if z.im >= 0.0 { 1.0 } else { -1.0 };
-            cells[self.c] = r - Cplx::new(0.0, a) * reference * self.phase;
+        let (im, re) = (
+            (z.im / beta).clamp(-3.0, 3.0),
+            ((z.re - 1.0) / beta).clamp(-3.0, 3.0),
+        );
+        self.presence += (im * im - re * re - self.presence) / 64.0;
+        if let Some(left) = self.next {
+            // Take the BPSK part away: the cells are plain pilots again. The
+            // second symbol of a Manchester pair has the sign that the two
+            // symbols give together.
+            let second = (MSG_SYMBOLS - left) % 2 == 1;
+            let d = match self.soft.len().checked_sub(2) {
+                Some(i) if second => z.im / beta - self.soft[i],
+                _ => z.im,
+            };
+            let a = if d >= 0.0 { 1.0 } else { -1.0 };
+            for (car, reference) in self.carriers.iter_mut().zip(&refs) {
+                let part = Cplx::new(0.0, a * beta) * reference;
+                cells[car.c] -= part * car.phase;
+                // The reference of the next symbols comes from the tone alone.
+                if let Some(u) = car.recent.back_mut() {
+                    *u -= part;
+                }
+            }
         }
         if let Some(s) = self.state.as_mut() {
             s.age_symbols += 1;
@@ -257,7 +315,7 @@ impl TestCarrier {
                     }
                     None => {
                         self.misses += 1;
-                        if self.misses >= MISSES {
+                        if self.misses >= MISSES && self.presence < 0.5 {
                             self.next = None;
                             self.candidate = None;
                         }
@@ -266,23 +324,24 @@ impl TestCarrier {
                 }
             }
             None => {
-                // The search: a Barker code with at most one error and a good CRC,
-                // then the same mode and depth one message later.
+                // The search: a Barker code with at most one error and a good CRC.
+                // Then the BPSK part must show in the points, or the same mode and
+                // depth must come one message later.
                 let (errors, m) = message?;
                 let m = m.filter(|_| errors <= 1)?;
                 let confirmed = self.candidate.is_some_and(|(c, age)| {
                     age == MSG_SYMBOLS && (c.mode, c.depth) == (m.mode, m.depth)
                 });
                 self.candidate = Some((m, 0));
-                if !confirmed {
+                if !confirmed && self.presence < 0.5 {
                     return None;
                 }
                 self.next = Some(MSG_SYMBOLS);
                 self.misses = 0;
                 self.state = Some(TestState {
                     message: m,
-                    good: 2,
-                    expected: 2,
+                    good: 1,
+                    expected: 1,
                     age_symbols: 0,
                 });
                 Some(m)
@@ -302,6 +361,13 @@ impl TestCarrier {
         }
         Some(TestMessage::parse(&bits))
     }
+}
+
+/// The carrier numbers of the message: the first and the last frequency pilot.
+/// The middle one stays a plain tone.
+pub fn test_carriers(mode: crate::params::Mode) -> [i32; 2] {
+    let p = crate::tables::freq_pilots(mode);
+    [i32::from(p[0].0), i32::from(p[2].0)]
 }
 
 #[cfg(test)]
