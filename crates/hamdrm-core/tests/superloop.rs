@@ -11,6 +11,7 @@ use hamdrm_core::rx::superrx::{SuperEvent, SuperReceiver};
 use hamdrm_core::rx::{ReceiverConfig, SNR_REF_BW_HZ};
 use hamdrm_core::tx::SuperTransmitter;
 use hamdrm_core::{Cplx, Real};
+use hamdrm_data::superfile::{FileEvent, FileReceiver, FileSender, SuperFile};
 
 /// Send a lead-in group and `groups` groups of `mode` with white noise; returns (blocks sent, blocks
 /// received right, groups reported).
@@ -89,6 +90,111 @@ fn fade(audio: &[f32], model: &ChannelModel, seed: u64) -> Vec<f32> {
     out.iter().map(|c| c.re as f32).collect()
 }
 
+/// The channel after the transmitter: `audio` is 0.5 s of silence and then the
+/// signal. Adds 2 s of silence, the fading of `model` and white noise. The SNR is
+/// that of the mean signal power (the channel has a mean power gain of 1).
+fn impair(
+    mut audio: Vec<f32>,
+    snr_db: Option<f64>,
+    seed: u64,
+    model: Option<&ChannelModel>,
+    rng: &mut Rng,
+) -> Vec<f32> {
+    let signal = audio.len();
+    audio.extend(std::iter::repeat_n(0.0, SAMPLE_RATE as usize * 2));
+    let power: f64 = audio[SAMPLE_RATE as usize / 2..signal]
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        / (signal - SAMPLE_RATE as usize / 2) as f64;
+    if let Some(m) = model {
+        audio = fade(&audio, m, seed);
+    }
+    if let Some(snr) = snr_db {
+        // Noise power in the reference bandwidth; the full band is 24 kHz.
+        let var = power / 10f64.powf(snr / 10.0) * (f64::from(SAMPLE_RATE) / 2.0) / SNR_REF_BW_HZ;
+        let sd = var.sqrt();
+        for v in &mut audio {
+            *v += (rng.gaussian() * sd) as f32;
+        }
+    }
+    audio
+}
+
+/// What [`send_file`] gives.
+struct FileRun {
+    file: Option<SuperFile>,
+    /// Source symbols of the file.
+    symbols: usize,
+    /// Blocks sent, without the lead-in group.
+    sent: usize,
+    /// Good blocks at the moment the file was complete (or at the end).
+    good: usize,
+    /// Blocks sent (without the lead-in group) at the time the file was complete.
+    used: Option<usize>,
+}
+
+/// Send a file of `bytes` random bytes with the fountain code in `groups` groups
+/// (and a lead-in group, which carries blocks too).
+fn send_file(
+    mode: usize,
+    bytes: usize,
+    groups: usize,
+    snr_db: Option<f64>,
+    seed: u64,
+    model: Option<&ChannelModel>,
+) -> (SuperFile, FileRun) {
+    let mut rng = Rng::new(seed);
+    let layout = Layout::new(Mode::B, Bandwidth::Wide);
+    let mut tx = SuperTransmitter::new(layout, mode, "TEST1").unwrap();
+    let block = tx.layout().modcod.payload_bytes();
+    let file = SuperFile {
+        name: "test.bin".into(),
+        data: rng.bytes(bytes),
+    };
+    let mut sender = FileSender::new(&file, block, seed as u8).unwrap();
+    let mut audio: Vec<f32> = vec![0.0; SAMPLE_RATE as usize / 2];
+    for _ in 0..=groups {
+        let mut payload = Vec::new();
+        while payload.len() < tx.group_bytes() {
+            payload.extend(sender.next_block());
+        }
+        tx.push_group(&payload, &mut audio);
+    }
+    tx.push_tail(&mut audio);
+    let per_group = tx.group_bytes() / block;
+    let audio = impair(audio, snr_db, seed, model, &mut rng);
+    let mut rx = SuperReceiver::new(&ReceiverConfig::default());
+    let mut files = FileReceiver::new();
+    let mut run = FileRun {
+        file: None,
+        symbols: sender.symbols(),
+        sent: groups * per_group,
+        good: 0,
+        used: None,
+    };
+    // Samples of the silence and the lead-in group, and of one group.
+    let group = (tx.group_seconds() * Real::from(SAMPLE_RATE)).round() as usize;
+    let start = SAMPLE_RATE as usize / 2 + group;
+    for (i, chunk) in audio.chunks(4800).enumerate() {
+        for ev in rx.push(chunk) {
+            let SuperEvent::Group(g) = ev else { continue };
+            // Groups on the air up to now (the receiver is some frames behind).
+            let on_air = ((i + 1) * 4800).saturating_sub(start).div_ceil(group);
+            for b in &g.blocks {
+                if run.file.is_none() && b.is_some() {
+                    run.good += 1;
+                }
+                if let Some(FileEvent::Done(f)) = files.push(b.as_deref()) {
+                    run.file = Some(f);
+                    run.used = Some(on_air.min(groups) * per_group);
+                }
+            }
+        }
+    }
+    (file, run)
+}
+
 /// As [`run`], with a layout and a fading channel. The SNR is that of the mean
 /// signal power (the channel has a mean power gain of 1).
 fn run_channel(
@@ -114,24 +220,7 @@ fn run_channel(
         sent.extend(data.chunks(block).map(<[u8]>::to_vec));
     }
     tx.push_tail(&mut audio);
-    let signal = audio.len();
-    audio.extend(std::iter::repeat_n(0.0, SAMPLE_RATE as usize * 2));
-    let power: f64 = audio[SAMPLE_RATE as usize / 2..signal]
-        .iter()
-        .map(|&v| f64::from(v) * f64::from(v))
-        .sum::<f64>()
-        / (signal - SAMPLE_RATE as usize / 2) as f64;
-    if let Some(m) = model {
-        audio = fade(&audio, m, seed);
-    }
-    if let Some(snr) = snr_db {
-        // Noise power in the reference bandwidth; the full band is 24 kHz.
-        let var = power / 10f64.powf(snr / 10.0) * (f64::from(SAMPLE_RATE) / 2.0) / SNR_REF_BW_HZ;
-        let sd = var.sqrt();
-        for v in &mut audio {
-            *v += (rng.gaussian() * sd) as f32;
-        }
-    }
+    let audio = impair(audio, snr_db, seed, model, &mut rng);
     let mut rx = SuperReceiver::new(&ReceiverConfig::default());
     let (mut good, mut reported) = (0, 0);
     let mut next = 0;
@@ -211,6 +300,73 @@ fn short_guard_in_noise() {
 }
 
 /// One run for a look at the events: `SUPER_MODE=0 SUPER_SNR=-1 HAMDRM_TRACE=1`.
+/// A file through the whole modem without noise: the source symbols alone.
+#[test]
+fn file_clean() {
+    let (file, run) = send_file(6, 12_000, 8, None, 3, None);
+    assert_eq!(run.symbols, 14);
+    assert_eq!(run.file, Some(file));
+}
+
+/// A file on the "good" HF channel at an SNR where fades take whole groups: the
+/// repair symbols fill the holes, whatever was lost.
+#[test]
+fn file_on_a_fading_channel() {
+    let model = hf_channel("good").unwrap();
+    let (file, run) = send_file(6, 12_000, 24, Some(9.0), 5, Some(&model));
+    eprintln!(
+        "{} symbols, {} blocks sent, {} good, complete after {:?}",
+        run.symbols, run.sent, run.good, run.used
+    );
+    assert_eq!(run.file, Some(file));
+    // Blocks were lost, and the file needed no more good blocks than symbols + 2.
+    assert!(run.good < run.used.unwrap());
+    assert!(run.good <= run.symbols + 2);
+}
+
+/// The fountain code on the HF channels: how many blocks must the sender send for
+/// one file? `FILE_MODES`, `FILE_SNR`, `FADE_CHANNELS`, `FILE_BYTES`, `FILE_SEEDS`.
+#[test]
+#[ignore]
+fn file_sweep() {
+    let list = |var: &str, default: &str| -> Vec<String> {
+        std::env::var(var)
+            .unwrap_or_else(|_| default.into())
+            .split(',')
+            .map(str::to_string)
+            .collect()
+    };
+    let bytes: usize = list("FILE_BYTES", "20000")[0].parse().unwrap();
+    let seeds: u64 = list("FILE_SEEDS", "3")[0].parse().unwrap();
+    for ch in list("FADE_CHANNELS", "good,poor") {
+        let model = hf_channel(&ch).unwrap();
+        for mode in list("FILE_MODES", "3,6") {
+            let mode: usize = mode.parse().unwrap();
+            for snr in list("FILE_SNR", "6,8,10,12") {
+                let snr: f64 = snr.parse().unwrap();
+                for seed in 1..=seeds {
+                    // Three times the file: enough for a loss of 60 %.
+                    let layout = Layout::new(Mode::B, Bandwidth::Wide);
+                    let t = SuperTransmitter::new(layout, mode, "T").unwrap();
+                    let per_group = t.group_bytes() / t.layout().modcod.payload_bytes();
+                    let k = (bytes + 13).div_ceil(t.layout().modcod.payload_bytes() - 9);
+                    let groups = (3 * k).div_ceil(per_group);
+                    let (file, run) = send_file(mode, bytes, groups, Some(snr), seed, Some(&model));
+                    let ok = run.file.as_ref() == Some(&file);
+                    println!(
+                        "{ch:9} mode {mode:2} {snr:5.1} dB seed {seed}: {} symbols, {} sent, complete after {} blocks ({} good){}",
+                        run.symbols,
+                        run.sent,
+                        run.used.map_or("-".into(), |u| u.to_string()),
+                        run.good,
+                        if ok { "" } else { "  NO FILE" },
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore]
 fn trace_one() {

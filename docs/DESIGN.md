@@ -401,8 +401,9 @@ This replaces the plan in *Better-FEC modes* above.
    (see *Fading tests*).
 6. [ ] Iterative channel estimation: decoded blocks become pilots, the block decodes
    again. Only for blocks that fail the first pass.
-7. [ ] Fountain code over the file segments; a repeat request asks for a number of
-   new segments, not for named ones.
+7. [x] Fountain code over the file (`hamdrm_data::fountain`, `superfile`); a repeat
+   request asks for a number of new symbols, not for named ones (see *The fountain
+   code*). The request has a format, but no program sends it yet (step 10).
 8. [ ] Narrow and wide layouts.
 9. [ ] The diversity receiver takes the new modes.
 10. [ ] Window (mockups first), command line, interop check that EasyDRF ignores the
@@ -663,6 +664,55 @@ is not tested yet with `pilot_lock`.
 
 Not done: more than one channel seed, the other guard intervals in fading, and
 multipath longer than the guard.
+
+### The fountain code (step 7)
+
+The format is in `docs/spec/superfile.md`. In short:
+
+- Each LDPC block carries one symbol of the file, with 7 bytes of header and a
+  CRC-16 (9 of 384 bytes for the smallest block).
+- The code is a systematic random linear code over GF(256). The first K symbols are
+  the file itself. All later symbols are random sums of all K source symbols.
+- The receiver needs any K good blocks (K + 1 in 0.4 % of the cases). It does not
+  matter which blocks the channel took.
+- The sender does not stop at the end of the file: it sends repair symbols. A
+  repeat is more repair symbols, and one repeat serves all receivers, each with
+  different losses.
+- The object has the file name and a CRC-32, so a wrong file does not pass.
+
+Why this code and not LT or Raptor codes: a file is 10 to 4096 symbols here, and
+for so few symbols LT codes need 5 to 20 % more symbols than K. The dense code
+needs none. Its cost is the Gaussian elimination, which the decoder does one symbol
+at a time. The worst case (4096 symbols of 375 bytes, repair symbols only) takes
+6.5 s in total; 1024 symbols take 0.2 s.
+
+One fault found on the way: the first coefficient generator was a xorshift
+register. It is linear over GF(2), so all coefficient vectors were in a space of 32
+dimensions and no file with more than 32 lost symbols was complete. The generator
+is now a multiply-and-shift mix, and a test with repair symbols only guards it.
+
+A file of 20 000 bytes (24 symbols) through the whole modem, mode B at 2.5 kHz,
+4 channel seeds (`file_sweep` in `tests/superloop.rs`). The figure is the number of
+blocks on the air when the file was complete, as a multiple of K:
+
+| Channel | Mode | 4 dB | 6 dB | 8 dB | 10 dB | 12 dB | 14 dB |
+|---|---|---|---|---|---|---|---|
+| good | 3, QPSK 1/2 | 1.48 | 1.17 | 1.03 | 1.00 | 1.00 | 1.00 |
+| poor | 3, QPSK 1/2 | 1.47 | 1.01 | 1.00 | 1.00 | 1.00 | 1.00 |
+| good | 6, 16-QAM 1/2 | no file | no file | 2.0 (3 of 4) | 1.44 | 1.17 | 1.02 |
+| poor | 6, 16-QAM 1/2 | no file | no file | 2.8 (1 of 4) | 1.21 | 1.00 | 1.00 |
+
+- In all 76 files that were complete, the receiver had K good blocks (K + 1 once).
+- The 90 % points of *Fading tests* are 5.8 and 5.4 dB for mode 3, 10.9 and
+  10.0 dB for mode 6. Below those points a file now costs air time and not a
+  failure: mode 3 at 4 dB needs 1.5 times the file.
+- On the good channel the long fades take whole groups. That is the case which
+  only the fountain code helps: mode 3 needs 1.17 times the file at 6 dB.
+- "No file" is within 3 times the file, the limit of the test.
+
+Not done: a program that sends a file or a repeat request (step 10); a display of
+the part of a picture that is there before the file is complete; objects above
+4096 symbols (1.5 MB at rate 1/4, 6.7 MB at rate 5/6).
 
 ## Open items
 
