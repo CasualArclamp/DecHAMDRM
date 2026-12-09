@@ -496,8 +496,12 @@ fn peak_reduction() {
             }
             let mut audio = Vec::new();
             let mut sent = Vec::new();
-            for _ in 0..4 {
-                let data = rng.bytes(tx.group_bytes());
+            for i in 0..4 {
+                // One group of zeros: the payload scrambler must keep the peaks low.
+                let mut data = rng.bytes(tx.group_bytes());
+                if i == 2 {
+                    data.iter_mut().skip(8).for_each(|b| *b = 0);
+                }
                 tx.push_group(&data, &mut audio);
                 sent.push(data);
             }

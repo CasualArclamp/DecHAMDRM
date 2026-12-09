@@ -851,6 +851,18 @@ it (`TxConfig::clip` is there). The test `peak_reduction` found that the last fr
 of a transmission had equal data cells, which made one peak of 12.9 dB; that frame
 now has random QPSK cells.
 
+**Payload scrambler.** The cable loop in mode 10 found a second fault. A request
+block is 9 bytes and zero padding, so its code word was almost all zeros and
+almost all cells were the same point. The sender did not decode the request
+(modes 3 and 6 did decode, with a signal 4 dB too loud). `hamdrm_super::codec` now
+does an XOR of the payload with the sequence of the DVB-S2 baseband scrambler
+(1 + x¹⁴ + x¹⁵) before the BCH code, and after the decode. This changes the signal
+format of all SuperHAMDRM modes. The loop passes in modes 3, 10 and 11.
+
+**The TX button.** The window has a large red TX button below the voice card, and
+the switch *TX sends: Files / Voice* (preference `tx_source`). TX sends the file
+queue or starts the voice; during a transmission the button is STOP.
+
 Not checked: fading channels, and a real transmitter. The gain is real only if the
 operator sets the drive by the peak (ALC at its start). The audio path of the
 radio must not change the phase response much: a steep audio filter makes the

@@ -1070,6 +1070,65 @@ impl App {
             self.engine
                 .send(Command::Voice(self.voice_on, s.clone(), self.prefs.voice));
         }
+        // The large TX button: it sends what the switch selects.
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("TX sends").color(DIM));
+            ui.selectable_value(&mut self.prefs.tx_voice, false, "Files");
+            ui.selectable_value(&mut self.prefs.tx_voice, true, "Voice");
+        });
+        let voice = self.prefs.tx_voice;
+        let ready = if voice {
+            !neural_missing
+        } else {
+            !self.queue.is_empty()
+        };
+        let (text, fill) = if busy {
+            ("■  STOP", Color32::from_rgb(235, 40, 40))
+        } else if ready {
+            ("TX", Color32::from_rgb(170, 24, 24))
+        } else {
+            ("TX", Color32::from_rgb(70, 30, 30))
+        };
+        let size = [ui.available_width(), 46.0];
+        let tx = ui
+            .add_enabled_ui(busy || ready, |ui| {
+                // add_sized puts the text in the centre of the button.
+                ui.add_sized(
+                    size,
+                    egui::Button::new(RichText::new(text).size(22.0).strong().color(WHITE))
+                        .fill(fill),
+                )
+            })
+            .inner
+            .on_disabled_hover_text(if voice {
+                "The neural voice weights are not downloaded (Settings)."
+            } else {
+                "Add a file first."
+            });
+        if tx.clicked() {
+            if busy && self.voice_on {
+                self.voice_on = false;
+                self.voice_since = None;
+                self.engine
+                    .send(Command::Voice(false, s.clone(), self.prefs.voice));
+            } else if busy {
+                self.engine.send(Command::StopTx);
+                self.tuning = false;
+            } else if voice {
+                self.voice_on = true;
+                self.voice_since = None;
+                self.engine
+                    .send(Command::Voice(true, s.clone(), self.prefs.voice));
+            } else {
+                let files = std::mem::take(&mut self.queue);
+                self.engine.send(if sup_on {
+                    Command::SendSuperFiles(files, s.clone(), sup)
+                } else {
+                    Command::SendFiles(files, s.clone())
+                });
+            }
+        }
         // BSR requests
         if !self.view.bsrs.is_empty() {
             ui.add_space(6.0);
@@ -1887,6 +1946,7 @@ fn main() -> eframe::Result {
     let mut jp2_quality: Option<u32> = None;
     let (mut tx_qam, mut tx_prot): (Option<String>, Option<u8>) = (None, None);
     let mut tx_super: Option<usize> = None;
+    let mut queue: Vec<PathBuf> = Vec::new();
     let mut hybrid_fetch = false;
     let (mut file, mut speed, mut out_dir, mut shot_path, mut after) =
         (None, 1.0, None, None, 10.0);
@@ -1907,6 +1967,8 @@ fn main() -> eframe::Result {
             "--prot" => tx_prot = args.next().and_then(|v| v.parse().ok()),
             // Show the SuperHAMDRM transmit card with this mode.
             "--super" => tx_super = args.next().and_then(|v| v.parse().ok()),
+            // Put this file into the transmit queue (for a screenshot).
+            "--queue" => queue.extend(args.next().map(PathBuf::from)),
             "--hybrid-fetch" => hybrid_fetch = true,
             "--iq" => iq = true,
             // Live I/Q from this stereo input device (also in unattended runs).
@@ -1998,7 +2060,7 @@ fn main() -> eframe::Result {
                 prefs,
                 save_prefs: !unattended,
                 iq_real_time: iq && speed == 1.0,
-                queue: Vec::new(),
+                queue,
                 wf_tex: None,
                 wf_pixels: Vec::new(),
                 wf_seen: 0,

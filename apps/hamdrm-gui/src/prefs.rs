@@ -38,6 +38,8 @@ pub struct Prefs {
     pub super_extra: u32,
     /// Peak reduction in the SuperHAMDRM modes.
     pub super_clip: bool,
+    /// The large TX button sends voice (true) or the file queue (false).
+    pub tx_voice: bool,
 }
 
 const GUARDS: [(Guard, &str); 5] = [
@@ -79,6 +81,7 @@ impl Default for Prefs {
             super_guard: Guard::Standard,
             super_extra: 20,
             super_clip: true,
+            tx_voice: false,
         }
     }
 }
@@ -160,6 +163,7 @@ impl Prefs {
             .map_or(Guard::Standard, |g| g.0);
         p.super_extra = num("super_extra").map_or(20, |v| v as u32).min(200);
         p.super_clip = get("super_clip") != Some("0");
+        p.tx_voice = get("tx_source") == Some("voice");
         p.ptt = PttConfig::from_lookup(|k| map.get(k).map(String::as_str));
         p
     }
@@ -226,6 +230,10 @@ impl Prefs {
         );
         kv("super_extra", self.super_extra.to_string());
         kv("super_clip", u8::from(self.super_clip).to_string());
+        kv(
+            "tx_source",
+            if self.tx_voice { "voice" } else { "files" }.to_string(),
+        );
         for (k, v) in self.ptt.to_pairs() {
             kv(k, v);
         }

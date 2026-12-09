@@ -43,6 +43,18 @@ fn wait(what: &str, a: &Engine, b: &Engine, limit: u64, mut done: impl FnMut() -
             );
         }
         std::thread::sleep(Duration::from_millis(200));
+        if std::env::var("LOOP_TRACE").is_ok() && t0.elapsed().as_millis() % 2000 < 200 {
+            for (n, e) in [("A", a), ("B", b)] {
+                e.with_view(|v| {
+                    eprintln!(
+                        "  {n}: in {:.0} dB, tx {}, super {:?}",
+                        v.input_db,
+                        v.tx.is_some(),
+                        v.superrx.as_ref().map(|x| (x.mode, x.last, x.file))
+                    )
+                });
+            }
+        }
     }
     eprintln!("{:>5.1} s  {what}", t0.elapsed().as_secs_f64());
 }
@@ -79,7 +91,7 @@ fn main() {
         mode,
         guard,
         extra_pct: 0,
-        clip: true,
+        clip: std::env::var("NO_CLIP").is_err(),
     };
 
     ea.send(Command::SendSuperFiles(vec![file], s.clone(), sup));

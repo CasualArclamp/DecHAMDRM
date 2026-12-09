@@ -47,6 +47,7 @@ impl Encoder {
         assert_eq!(payload.len() * 8, p.k_bch, "payload length");
         let mut frame = vec![0u8; BLOCK_BITS / 8];
         frame[..payload.len()].copy_from_slice(payload);
+        scramble(&mut frame[..payload.len()]);
         self.bch.encode(&mut frame[..p.n_bch / 8]);
         let (info, parity) = frame.split_at_mut(p.n_bch / 8);
         self.ldpc.encode(info, parity);
@@ -61,6 +62,23 @@ impl Encoder {
             }
         }
         self.modcod.constellation.map(&bits, out);
+    }
+}
+
+/// Energy dispersal: XOR the payload with the sequence of the DVB-S2 baseband
+/// scrambler (EN 302 307-1 §5.2.4: 1 + x¹⁴ + x¹⁵, start value 100101010000000).
+/// Without it a payload of equal bytes (a short block and its zero padding) gives
+/// a code word that is almost all zeros: almost all cells are then the same point,
+/// the OFDM symbols have very large peaks, and the receiver does not decode.
+/// The same call removes the sequence.
+fn scramble(payload: &mut [u8]) {
+    let mut reg: u16 = 0b000_0000_1010_1001; // bit i = stage i + 1
+    for byte in payload {
+        for bit in (0..8).rev() {
+            let out = ((reg >> 13) ^ (reg >> 14)) & 1;
+            reg = ((reg << 1) | out) & 0x7FFF;
+            *byte ^= (out as u8) << bit;
+        }
     }
 }
 
@@ -123,7 +141,11 @@ impl Decoder {
         let outcome = self.ldpc.decode(&self.quantized, &mut info, max_iterations);
         let bch = self.bch.decode(&mut info);
         Decoded {
-            payload: bch.is_ok().then(|| info[..p.k_bch / 8].to_vec()),
+            payload: bch.is_ok().then(|| {
+                let mut payload = info[..p.k_bch / 8].to_vec();
+                scramble(&mut payload);
+                payload
+            }),
             iterations: outcome.iterations,
             converged: outcome.converged,
             bch_corrected: bch.unwrap_or(0),
