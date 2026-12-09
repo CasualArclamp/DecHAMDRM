@@ -1131,6 +1131,14 @@ Other changes of this date:
   | −1 dB | 7 of 24 | 22 of 24 | 17 of 24 | 24 of 24 |
 
   At 0 dB and above all variants get the first group.
+- **The decision must be safe on a real channel.** In an acoustic test (speaker
+  to microphone) the receiver waited without end on an OFDM signal: the
+  channel had a dip at 1100 Hz, one of the two places of the measurement. Now
+  there are four places (750, 1875, 2062.5, 2250 Hz above the DC carrier) and
+  the strongest one counts; the wait is 4 s at most; and the timing search
+  starts new after the wait, without the samples of the tones. With a second
+  path of 0.9 times the level (dips at 1091 Hz, or 2182 Hz, or 686 and
+  2057 Hz) all first groups decode at 15 dB.
 - The start adds 2.2 s to a transmission in mode B.
 
 ## Open items

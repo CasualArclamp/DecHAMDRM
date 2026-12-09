@@ -785,7 +785,18 @@ fn lead_in_sweep() {
                 let (mut first, mut all, mut sent_all) = (0, 0, 0);
                 for seed in 0..seeds {
                     let mut rng = Rng::new(100 + seed);
-                    let layout = Layout::new(Mode::B, Bandwidth::Wide);
+                    // `LEAD_OFDM` = A, B or E; `LEAD_GUARD` = 16 for the 1/16 guard.
+                    let base = match std::env::var("LEAD_OFDM").as_deref() {
+                        Ok("A") => Mode::A,
+                        Ok("E") => Mode::E,
+                        _ => Mode::B,
+                    };
+                    let guard = match std::env::var("LEAD_GUARD").as_deref() {
+                        Ok("16") => Guard::Sixteenth,
+                        Ok("8") => Guard::Eighth,
+                        _ => Guard::Standard,
+                    };
+                    let layout = Layout::new(base.with_guard(guard).unwrap(), Bandwidth::Wide);
                     let mut tx =
                         SuperTransmitter::with_depth(layout, mode as usize, "TEST1", 350.0, 0.2, 1)
                             .unwrap();
@@ -802,6 +813,16 @@ fn lead_in_sweep() {
                     }
                     tx.push_tail(&mut audio);
                     audio.extend(std::iter::repeat_n(0.0, 48_000));
+                    // `LEAD_ECHO` = samples: a second path of 0.9 times the level,
+                    // which gives deep dips (22 samples: at 1091 Hz).
+                    if let Some(d) = std::env::var("LEAD_ECHO")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                    {
+                        for i in (d..audio.len()).rev() {
+                            audio[i] += 0.9 * audio[i - d];
+                        }
+                    }
                     let audio = impair(audio, Some(snr), 100 + seed, None, &mut rng);
                     let mut rx = SuperReceiver::new(&ReceiverConfig::default());
                     for chunk in audio.chunks(4800) {

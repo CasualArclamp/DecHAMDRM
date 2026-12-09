@@ -608,8 +608,8 @@ impl TuneSignal {
 }
 
 /// Where the tune reader measures the power of an OFDM signal, Hz above the DC
-/// carrier: at the zeros of its window around the tones.
-const TUNE_PROBE_HZ: [Real; 2] = [750.0, 1875.0];
+/// carrier: at zeros of its window around the tones, or far from them.
+const TUNE_PROBE_HZ: [Real; 4] = [750.0, 1875.0, 2062.5, 2250.0];
 /// [`TuneReader::fill`] below this: tones and no OFDM signal.
 const TUNE_FILL: Real = 0.6;
 /// Samples between two values of the tune reader, and the length of its window.
@@ -648,10 +648,10 @@ pub struct TuneReader {
     count: usize,
     tones: [Vec<Cplx>; 3],
     /// Two places between and after the tones, where an OFDM signal has data.
-    probes: [Vec<Cplx>; 2],
-    /// The mean power at the tones and at the probes (0.2 s).
+    probes: [Vec<Cplx>; 4],
+    /// The mean power at the tones and at each probe (0.2 s).
     tone_power: Real,
-    probe_power: Real,
+    probe_power: [Real; 4],
     window: Vec<Real>,
     /// The last values of the three tones, and the sum of the middle one.
     z: VecDeque<[Cplx; 3]>,
@@ -684,7 +684,7 @@ impl TuneReader {
                 .collect()
         });
         let probes = TUNE_PROBE_HZ.map(|f| {
-            (0..128)
+            (0..256)
                 .map(|i| Cplx::from_polar(1.0, -2.0 * PI * f * i as Real / Real::from(SAMPLE_RATE)))
                 .collect()
         });
@@ -702,7 +702,7 @@ impl TuneReader {
             tones,
             probes,
             tone_power: 0.0,
-            probe_power: 0.0,
+            probe_power: [0.0; 4],
             window: (0..TUNE_WINDOW)
                 .map(|i| 0.5 - 0.5 * (2.0 * PI * (i as Real + 0.5) / TUNE_WINDOW as Real).cos())
                 .collect(),
@@ -743,7 +743,9 @@ impl TuneReader {
     /// noise.
     pub fn fill(&self) -> Real {
         if self.tone_power > 0.0 {
-            self.probe_power / self.tone_power
+            // The strongest place: a channel with a dip at one of them (and not
+            // at the tones) must not look like tones alone.
+            self.probe_power.iter().copied().fold(0.0, Real::max) / self.tone_power
         } else {
             1.0
         }
@@ -777,20 +779,21 @@ impl TuneReader {
             }
             let first = self.count - TUNE_WINDOW;
             let mut z = [Cplx::new(0.0, 0.0); 3];
-            let mut probe = [Cplx::new(0.0, 0.0); 2];
+            let mut probe = [Cplx::new(0.0, 0.0); 4];
             for (i, (&x, &w)) in self.recent.iter().zip(&self.window).enumerate() {
                 let x = x * w;
                 for (z, tone) in z.iter_mut().zip(&self.tones) {
                     *z += x * tone[(first + i) % 128];
                 }
                 for (z, tone) in probe.iter_mut().zip(&self.probes) {
-                    *z += x * tone[(first + i) % 128];
+                    *z += x * tone[(first + i) % 256];
                 }
             }
             let tone = z.iter().map(|z| z.norm_sqr()).sum::<Real>() / 3.0;
-            let other = probe.iter().map(|z| z.norm_sqr()).sum::<Real>() / 2.0;
             self.tone_power += (tone - self.tone_power) / 300.0;
-            self.probe_power += (other - self.probe_power) / 300.0;
+            for (p, z) in self.probe_power.iter_mut().zip(probe) {
+                *p += (z.norm_sqr() - *p) / 300.0;
+            }
             // The middle tone has no message: its mean over 33 values (22 ms) is
             // the phase reference of the value in the centre.
             self.z.push_back(z);

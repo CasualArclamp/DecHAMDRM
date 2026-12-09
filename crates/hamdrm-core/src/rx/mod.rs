@@ -280,6 +280,9 @@ pub enum ReceiverEvent {
     Resynchronising,
 }
 
+/// The timing search waits on tones alone for this time at most.
+const TUNE_HOLD_S: Real = 4.0;
+
 /// Snapshot of the receiver's plot data (see [`Receiver::visuals`]).
 #[derive(Debug, Clone, Default)]
 pub struct Visuals {
@@ -381,6 +384,8 @@ pub struct Receiver {
     tune: crate::testcarrier::TuneReader,
     /// The input is tones alone: the timing search waits.
     tune_hold: bool,
+    /// Samples that the timing search waited on these tones.
+    tune_waited: usize,
     good_facs: usize,
     delayed_cnt: usize,
     delayed_done: bool,
@@ -439,6 +444,7 @@ impl Receiver {
             guard_switch: None,
             tune: crate::testcarrier::TuneReader::new(),
             tune_hold: false,
+            tune_waited: 0,
             good_facs: 0,
             delayed_cnt: DELAYED_TRACKING_FACS,
             delayed_done: false,
@@ -660,7 +666,15 @@ impl Receiver {
         // SuperHAMDRM transmission): the timing search gets a wrong result
         // there, and the data then starts without a lock. Wait for the OFDM
         // signal, with the frequency that the tones gave.
-        if self.state == RxState::Acquisition && self.tune.tones_only() {
+        let tones = self.tune.tones_only();
+        if !tones {
+            self.tune_waited = 0;
+        }
+        // Not without end: if the decision is wrong on some channel, the
+        // search starts after `TUNE_HOLD_S` as it did before.
+        let limit = (TUNE_HOLD_S * Real::from(SAMPLE_RATE)) as usize;
+        if self.state == RxState::Acquisition && tones && self.tune_waited < limit {
+            self.tune_waited += samples.len();
             if !self.tune_hold {
                 self.tune_hold = true;
                 self.resync();
@@ -669,7 +683,13 @@ impl Receiver {
         }
         if self.tune_hold {
             self.tune_hold = false;
-            self.timesync.restart(self.mode);
+            // A new timing search without the samples of the tones: they agree
+            // with each guard interval, so the search took the longest one.
+            let mut t = TimeSync::new(self.mode);
+            if self.cfg.search_guards {
+                t.search_guards(true);
+            }
+            self.timesync = t;
         }
         // `samples` end at the input position `samples_in` (the resampler's ratio is
         // within 0.2 % of one, and its delay is the same for every receiver).
