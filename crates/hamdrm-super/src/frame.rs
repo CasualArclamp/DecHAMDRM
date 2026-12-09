@@ -333,6 +333,8 @@ pub struct GroupDecoder {
     hint: Option<usize>,
     /// Locks made by [`Self::sync`].
     synced: usize,
+    /// Frames since the end of the last group with a good header.
+    since: usize,
 }
 
 impl GroupDecoder {
@@ -354,6 +356,7 @@ impl GroupDecoder {
             max_iterations: 100,
             hint: None,
             synced: 0,
+            since: 0,
         }
     }
 
@@ -426,6 +429,31 @@ impl GroupDecoder {
         while self.frames.len() > longest {
             self.frames.pop_front();
         }
+        // A group of the other length can start where the last group ended (the
+        // sender changed between a BPSK mode and another mode).
+        self.since += 1;
+        if let Some((locked, _)) = &self.lock {
+            for i in 0..self.probes.len() {
+                let probe = &self.probes[i];
+                if probe.frames == locked.frames || probe.frames != self.since {
+                    continue;
+                }
+                let Some(cells) = self.last_frames(probe.frames) else {
+                    continue;
+                };
+                let fit = Self::fit_header(probe, &cells);
+                if fit.metric < ACCEPT || !self.accepts(fit.word, probe) {
+                    continue;
+                }
+                let layout = GroupLayout::new(word_mode(fit.word), self.n_mux)?;
+                self.lock = Some((layout.clone(), layout.frames));
+                self.depth = word_depth(fit.word);
+                self.history.clear();
+                self.misses = 0;
+                self.since = 0;
+                return Some(self.decode(&layout, &cells, &fit));
+            }
+        }
         if let Some((layout, left)) = self.lock.as_mut() {
             *left -= 1;
             if *left > 0 {
@@ -451,6 +479,7 @@ impl GroupDecoder {
             let good = fit.metric >= KEEP && self.accepts(fit.word, &layout);
             if good {
                 self.misses = 0;
+                self.since = 0;
             } else {
                 self.misses += 1;
                 if self.misses >= MISSES {
@@ -490,6 +519,7 @@ impl GroupDecoder {
             self.depth = word_depth(fit.word);
             self.history.clear();
             self.misses = 0;
+            self.since = 0;
             return Some(self.decode(&layout, &cells, &fit));
         }
         None

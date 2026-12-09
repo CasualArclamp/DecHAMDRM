@@ -17,12 +17,16 @@ for 5/6). Each block is:
 |---|---|
 | 1 | Kind: 1 = symbol, 2 = repeat request. Other values: not a block of this layer. |
 | 1 | Transfer number. The sender changes it for each new file. |
-| 3 | Object length L in bytes (5 to 16 777 215). |
-| 2 | Kind 1: the symbol number (ESI). Kind 2: the number of symbols asked for. |
-| T = P - 9 | Kind 1: the symbol. Kind 2: zeros. |
+| 3 | Object length L in bytes (5 to 1 536 000). |
+| 2 | Kind 1: the number (ESI) of the first symbol. Kind 2: the number of symbols asked for. |
+| P - 9 | Kind 1: floor((P - 9) / T) symbols of T bytes, with successive numbers; zeros fill the rest. Kind 2: zeros. |
 | 2 | CRC-16 CCITT over all bytes before (preset ones, inverted, as for DRM packets). |
 
-A transfer is the set of blocks with the same transfer number, object length and P.
+The symbol size T does not depend on P, so the mode can change in the middle of
+a file. T = 125 · m bytes, with m = ceil(L / 512 000), 1 to 3. A block thus has 3
+(rate 1/4), 5, 6, 9, 10, 11 or 13 (rate 5/6) symbols of 125 bytes.
+
+A transfer is the set of blocks with the same transfer number and object length.
 A receiver that sees a block of another transfer drops the transfer in progress.
 Blocks of a transfer that is complete are ignored.
 
@@ -66,9 +70,13 @@ itself, then repair symbols for as long as it likes. It fills all blocks of a gr
 After 65 535 the number starts again at 0.
 
 A repeat is more symbols with numbers above those already sent. The repeat can use
-another mode with the same P: the modes with the same code rate (QPSK, 16-QAM and
-64-QAM at 3/5; 16-QAM and 64-QAM at 3/4; QPSK and 16-QAM at 1/2; BPSK and QPSK at
-1/4).
+any mode.
+
+The sender can change the mode between two groups. With an interleaver over D
+groups it first sends D - 1 groups without data in the old mode. The receiver
+follows the group header; a change between a BPSK mode and another mode changes
+the group length (31 and 16 frames), and the receiver then looks for a header of
+the other length where the last group ended.
 
 ## 5. The repeat request
 

@@ -1,9 +1,11 @@
 //! The file layer of the SuperHAMDRM modes: a file in the blocks of the groups,
 //! with the fountain code of [`crate::fountain`] (`docs/spec/superfile.md`).
 //!
-//! Each LDPC block of a group carries one fountain symbol of the file, with a small
-//! header and a CRC. A block that does not decode is one lost symbol, and any other
-//! symbol replaces it: the sender only sends more symbols. There are no segment
+//! Each LDPC block of a group carries some fountain symbols of the file (3 to 13,
+//! as the code rate gives room), with a small header and a CRC. The symbol size
+//! does not depend on the mode, so the mode can change in the middle of a file.
+//! A block that does not decode is some lost symbols, and any other symbols
+//! replace them: the sender only sends more symbols. There are no segment
 //! numbers to ask for. A receiver that is not complete at the end asks for a number
 //! of symbols ([`FileReceiver::request`]), and the sender continues
 //! ([`FileSender::next_block`]).
@@ -15,8 +17,10 @@ use crate::fountain::{Decoder, Encoder, MAX_SYMBOLS};
 
 /// Bytes of a block that are not symbol data: 7 of header, 2 of CRC.
 pub const BLOCK_OVERHEAD: usize = 9;
-/// The largest object (the length field has 24 bits).
-pub const MAX_OBJECT: usize = (1 << 24) - 1;
+/// The unit of the fountain symbol size, bytes ([`symbol_bytes`]).
+pub const UNIT: usize = 125;
+/// The largest object: [`MAX_SYMBOLS`] symbols of three units.
+pub const MAX_OBJECT: usize = 3 * UNIT * MAX_SYMBOLS;
 
 const KIND_SYMBOL: u8 = 1;
 const KIND_REQUEST: u8 = 2;
@@ -77,15 +81,32 @@ impl SuperFile {
     }
 }
 
+/// Bytes of one fountain symbol for an object of `object_len` bytes.
+///
+/// The size does not depend on the SuperHAMDRM mode, so a transmission can change
+/// its mode in the middle of a file and a repeat can use another mode. It is
+/// [`UNIT`] bytes, or 2 or 3 times that for an object that is too large for
+/// [`MAX_SYMBOLS`] symbols of the smaller size. Three units fill the smallest
+/// block (384 bytes).
+pub fn symbol_bytes(object_len: usize) -> usize {
+    UNIT * object_len.div_ceil(UNIT * MAX_SYMBOLS).clamp(1, 3)
+}
+
+/// Symbols in one block of `block_bytes` bytes, for an object of `object_len`.
+pub fn symbols_per_block(object_len: usize, block_bytes: usize) -> usize {
+    block_bytes.saturating_sub(BLOCK_OVERHEAD) / symbol_bytes(object_len)
+}
+
 /// What a block says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
-    /// One fountain symbol of a transfer.
+    /// Fountain symbols of a transfer: `symbols` is a whole number of symbols of
+    /// [`symbol_bytes`] bytes, with the numbers `esi`, `esi + 1`, …
     Symbol {
         id: u8,
         object_len: usize,
         esi: u16,
-        symbol: Vec<u8>,
+        symbols: Vec<u8>,
     },
     /// A receiver asks the sender of transfer `id` for `count` more symbols.
     Request {
@@ -96,16 +117,16 @@ pub enum Block {
 }
 
 impl Block {
-    /// The block of `block_bytes` bytes. A symbol must have `block_bytes` -
-    /// [`BLOCK_OVERHEAD`] bytes.
+    /// The block of `block_bytes` bytes. The symbols must fit in `block_bytes` -
+    /// [`BLOCK_OVERHEAD`] bytes; the rest is zero.
     pub fn to_bytes(&self, block_bytes: usize) -> Vec<u8> {
         let (kind, id, len, number, data): (u8, u8, usize, u16, &[u8]) = match self {
             Block::Symbol {
                 id,
                 object_len,
                 esi,
-                symbol,
-            } => (KIND_SYMBOL, *id, *object_len, *esi, symbol),
+                symbols,
+            } => (KIND_SYMBOL, *id, *object_len, *esi, symbols),
             Block::Request {
                 id,
                 object_len,
@@ -134,12 +155,16 @@ impl Block {
         let object_len = u32::from_be_bytes([0, b[2], b[3], b[4]]) as usize;
         let number = u16::from_be_bytes([b[5], b[6]]);
         match b[0] {
-            KIND_SYMBOL => Some(Block::Symbol {
-                id,
-                object_len,
-                esi: number,
-                symbol: b[7..n].to_vec(),
-            }),
+            KIND_SYMBOL => {
+                let t = symbol_bytes(object_len);
+                let count = (n - 7) / t;
+                Some(Block::Symbol {
+                    id,
+                    object_len,
+                    esi: number,
+                    symbols: b[7..7 + count * t].to_vec(),
+                })
+            }
             KIND_REQUEST => Some(Block::Request {
                 id,
                 object_len,
@@ -156,63 +181,64 @@ pub struct FileSender {
     enc: Encoder,
     id: u8,
     object_len: usize,
-    block_bytes: usize,
     next: u16,
 }
 
 impl FileSender {
-    /// `block_bytes` is the payload of one LDPC block
-    /// (`hamdrm_super::Modcod::payload_bytes`); `id` tells this transfer from the
-    /// one before. `None` if the file is too large for this block size
-    /// ([`MAX_SYMBOLS`] symbols, [`MAX_OBJECT`] bytes).
-    pub fn new(file: &SuperFile, block_bytes: usize, id: u8) -> Option<Self> {
+    /// `id` tells this transfer from the one before. `None` if the file is too
+    /// large ([`MAX_OBJECT`] bytes).
+    pub fn new(file: &SuperFile, id: u8) -> Option<Self> {
         let object = file.to_object();
         if object.len() > MAX_OBJECT {
             return None;
         }
-        let enc = Encoder::new(&object, block_bytes.checked_sub(BLOCK_OVERHEAD)?)?;
+        let enc = Encoder::new(&object, symbol_bytes(object.len()))?;
         Some(Self {
             enc,
             id,
             object_len: object.len(),
-            block_bytes,
             next: 0,
         })
     }
 
-    /// Source symbols of the file: the receiver needs this number of good blocks.
+    /// Source symbols of the file: the receiver needs this number of symbols.
     pub fn symbols(&self) -> usize {
         self.enc.k()
     }
 
-    /// The block size this sender was made for.
-    pub fn block_bytes(&self) -> usize {
-        self.block_bytes
+    /// Symbols in one block of `block_bytes` bytes.
+    pub fn per_block(&self, block_bytes: usize) -> usize {
+        symbols_per_block(self.object_len, block_bytes)
     }
 
-    /// Blocks made so far.
+    /// Symbols made so far.
     pub fn sent(&self) -> u16 {
         self.next
     }
 
-    /// Continue at symbol `esi` (a repeat after the sender started again: use a
-    /// number above all that went out before).
+    /// Continue at symbol `esi`.
     pub fn set_next(&mut self, esi: u16) {
         self.next = esi;
     }
 
-    /// The next block. The first [`Self::symbols`] blocks are the file itself, all
-    /// later ones are repair symbols.
-    pub fn next_block(&mut self) -> Vec<u8> {
+    /// The next block, of `block_bytes` bytes (the payload of one LDPC block,
+    /// `hamdrm_super::Modcod::payload_bytes`; it can change from block to block).
+    /// The first [`Self::symbols`] symbols are the file itself, all later ones
+    /// are repair symbols.
+    pub fn next_block(&mut self, block_bytes: usize) -> Vec<u8> {
         let esi = self.next;
-        self.next = self.next.wrapping_add(1);
+        let mut symbols = Vec::new();
+        for _ in 0..self.per_block(block_bytes) {
+            symbols.extend(self.enc.symbol(self.next));
+            self.next = self.next.wrapping_add(1);
+        }
         Block::Symbol {
             id: self.id,
             object_len: self.object_len,
             esi,
-            symbol: self.enc.symbol(esi),
+            symbols,
         }
-        .to_bytes(self.block_bytes)
+        .to_bytes(block_bytes)
     }
 
     /// Is `block` a request for this transfer? Returns the number of symbols.
@@ -233,13 +259,12 @@ impl FileSender {
 struct Key {
     id: u8,
     object_len: usize,
-    block_bytes: usize,
 }
 
 /// What [`FileReceiver::push`] reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileEvent {
-    /// The first block of a new transfer: `symbols` good blocks are necessary.
+    /// The first block of a new transfer: `symbols` symbols are necessary.
     Started { id: u8, symbols: usize },
     /// The file is complete.
     Done(SuperFile),
@@ -275,37 +300,30 @@ impl FileReceiver {
 
     /// One block of a group: its payload, or `None` if it did not decode.
     pub fn push(&mut self, block: Option<&[u8]>) -> Option<FileEvent> {
-        let parsed = block.and_then(|b| Some((b.len(), Block::parse(b)?)));
-        let Some((
-            block_bytes,
-            Block::Symbol {
-                id,
-                object_len,
-                esi,
-                symbol,
-            },
-        )) = parsed
+        let Some(Block::Symbol {
+            id,
+            object_len,
+            esi,
+            symbols,
+        }) = block.and_then(Block::parse)
         else {
             if self.dec.is_some() {
                 self.lost += 1;
             }
             return None;
         };
-        let key = Key {
-            id,
-            object_len,
-            block_bytes,
-        };
+        let key = Key { id, object_len };
         if self.done == Some(key) {
             return None;
         }
+        let t = symbol_bytes(object_len);
         let mut event = None;
         if self.key != Some(key) {
-            let k = object_len.div_ceil(symbol.len().max(1));
+            let k = object_len.div_ceil(t);
             if object_len < 5 || k > MAX_SYMBOLS {
                 return None;
             }
-            self.dec = Decoder::new(k, symbol.len());
+            self.dec = Decoder::new(k, t);
             self.dec.as_ref()?;
             self.key = Some(key);
             self.done = None;
@@ -314,7 +332,9 @@ impl FileReceiver {
         }
         self.good += 1;
         let dec = self.dec.as_mut()?;
-        dec.push(esi, &symbol);
+        for (i, symbol) in symbols.chunks_exact(t).enumerate() {
+            dec.push(esi.wrapping_add(i as u16), symbol);
+        }
         if let Some(mut object) = dec.object() {
             object.truncate(object_len);
             self.dec = None;
@@ -330,13 +350,13 @@ impl FileReceiver {
         event
     }
 
-    /// The block that asks the sender for the symbols that are still necessary,
-    /// with a margin for the share of blocks that were lost so far, plus one.
-    /// `None` if no transfer is in progress.
-    pub fn request(&self) -> Option<Vec<u8>> {
+    /// The block (of `block_bytes` bytes) that asks the sender for the symbols
+    /// that are still necessary, with a margin for the share of blocks that were
+    /// lost so far, plus one. `None` if no transfer is in progress.
+    pub fn request(&self, block_bytes: usize) -> Option<Vec<u8>> {
         let (key, dec) = (self.key?, self.dec.as_ref()?);
         let seen = (self.good + self.lost).max(1);
-        // Blocks to send so that `missing` of them arrive, at the loss so far (at
+        // Symbols to send so that `missing` of them arrive, at the loss so far (at
         // most 3 of 4).
         let pass = (self.good as f64 / seen as f64).max(0.25);
         let count = (dec.missing() as f64 / pass).ceil() as usize + 1;
@@ -346,7 +366,7 @@ impl FileReceiver {
                 object_len: key.object_len,
                 count: count.min(usize::from(u16::MAX)) as u16,
             }
-            .to_bytes(key.block_bytes),
+            .to_bytes(block_bytes),
         )
     }
 }
@@ -391,12 +411,26 @@ mod tests {
     }
 
     #[test]
+    fn symbol_sizes() {
+        assert_eq!(symbol_bytes(10), 125);
+        assert_eq!(symbol_bytes(125 * MAX_SYMBOLS), 125);
+        assert_eq!(symbol_bytes(125 * MAX_SYMBOLS + 1), 250);
+        assert_eq!(symbol_bytes(375 * MAX_SYMBOLS), 375);
+        // Symbols in the blocks of the code rates 1/4 to 5/6.
+        let per: Vec<usize> = [384, 654, 879, 1194, 1329, 1464, 1644]
+            .iter()
+            .map(|&b| symbols_per_block(10, b))
+            .collect();
+        assert_eq!(per, [3, 5, 6, 9, 10, 11, 13]);
+    }
+
+    #[test]
     fn block_round_trip() {
         let b = Block::Symbol {
             id: 9,
             object_len: 70_000,
             esi: 300,
-            symbol: vec![5; 375],
+            symbols: vec![5; 375],
         };
         let mut bytes = b.to_bytes(384);
         assert_eq!(bytes.len(), 384);
@@ -406,21 +440,27 @@ mod tests {
         assert_eq!(Block::parse(&[0u8; 384]), None);
     }
 
-    /// Every third block is lost; the sender only continues.
+    /// Every third block is lost; the sender only continues. The block size
+    /// changes in the middle of the file (a change of the mode).
     #[test]
-    fn file_with_lost_blocks() {
+    fn file_with_lost_blocks_and_a_mode_change() {
         let f = file(20_000);
-        let mut tx = FileSender::new(&f, 384, 1).unwrap();
+        let mut tx = FileSender::new(&f, 1).unwrap();
         let k = tx.symbols();
-        assert_eq!(k, (20_000 + 12 + 4usize).div_ceil(375));
+        assert_eq!(k, (20_000 + 12 + 4usize).div_ceil(125));
         let mut rx = FileReceiver::new();
         let mut got = None;
-        let mut sent = 0;
+        let mut blocks = 0;
         while got.is_none() {
-            let b = tx.next_block();
-            sent += 1;
-            assert!(sent < 2 * k, "no file after {sent} blocks");
-            let ev = rx.push((sent % 3 != 0).then_some(&b[..]));
+            let size = if blocks < 20 { 384 } else { 1194 };
+            let b = tx.next_block(size);
+            assert_eq!(b.len(), size);
+            blocks += 1;
+            assert!(
+                usize::from(tx.sent()) < 2 * k,
+                "no file after {blocks} blocks"
+            );
+            let ev = rx.push((blocks % 3 != 0).then_some(&b[..]));
             match ev {
                 Some(FileEvent::Done(f)) => got = Some(f),
                 Some(FileEvent::Started { id, symbols }) => assert_eq!((id, symbols), (1, k)),
@@ -429,38 +469,42 @@ mod tests {
             }
         }
         assert_eq!(got, Some(f));
-        // 3 blocks for each 2 symbols, and no more than 2 symbols extra.
-        assert!(sent <= (k + 2) * 3 / 2 + 2, "{sent} blocks for {k} symbols");
+        // 3 symbols sent for each 2 that arrive, and no more than 2 blocks extra.
+        let sent = usize::from(tx.sent());
+        assert!(sent <= (k + 2) * 3 / 2 + 3 * 9, "{sent} symbols for {k}");
         // The later blocks of the same transfer do not start it again.
-        assert_eq!(rx.push(Some(&tx.next_block())), None);
+        assert_eq!(rx.push(Some(&tx.next_block(384))), None);
         assert_eq!(rx.progress(), None);
     }
 
     #[test]
     fn repeat_request() {
         let f = file(6000);
-        let mut tx = FileSender::new(&f, 384, 4).unwrap();
+        let mut tx = FileSender::new(&f, 4).unwrap();
         let k = tx.symbols();
         let mut rx = FileReceiver::new();
-        assert_eq!(rx.request(), None);
+        assert_eq!(rx.request(384), None);
         // The first pass: the file once, half of the blocks lost.
-        for i in 0..k {
-            let b = tx.next_block();
+        let blocks = 2 * k.div_ceil(6);
+        for i in 0..blocks {
+            let b = tx.next_block(384);
             rx.push((i % 2 == 0).then_some(&b[..]));
         }
         let (have, need) = rx.progress().unwrap();
-        assert_eq!((have, need), (k.div_ceil(2), k));
-        let req = rx.request().unwrap();
+        assert_eq!(need, k);
+        assert_eq!(have, 3 * blocks / 2);
+        let req = rx.request(654).unwrap();
+        assert_eq!(req.len(), 654);
         let count = tx.requested(&req).unwrap();
         // Half of the blocks pass: twice the missing symbols, plus one.
         assert_eq!(usize::from(count), (k - have) * 2 + 1);
         // A request for another transfer is not for this sender.
-        let other = FileSender::new(&f, 384, 5).unwrap();
+        let other = FileSender::new(&f, 5).unwrap();
         assert_eq!(other.requested(&req), None);
-        // The repeat, with the same loss.
+        // The repeat in another mode, with the same loss.
         let mut done = None;
-        for i in 0..count {
-            let b = tx.next_block();
+        for i in 0..usize::from(count).div_ceil(5) {
+            let b = tx.next_block(654);
             if let Some(FileEvent::Done(f)) = rx.push((i % 2 == 0).then_some(&b[..])) {
                 done = Some(f);
             }
@@ -471,16 +515,16 @@ mod tests {
     #[test]
     fn a_new_transfer_replaces_the_old_one() {
         let (a, b) = (file(3000), file(4000));
-        let mut ta = FileSender::new(&a, 384, 1).unwrap();
-        let mut tb = FileSender::new(&b, 384, 2).unwrap();
+        let mut ta = FileSender::new(&a, 1).unwrap();
+        let mut tb = FileSender::new(&b, 2).unwrap();
         let mut rx = FileReceiver::new();
         for _ in 0..4 {
-            rx.push(Some(&ta.next_block()));
+            rx.push(Some(&ta.next_block(384)));
         }
-        assert_eq!(rx.progress().map(|p| p.0), Some(4));
+        assert_eq!(rx.progress().map(|p| p.0), Some(12));
         let mut done = None;
-        for _ in 0..tb.symbols() {
-            if let Some(FileEvent::Done(f)) = rx.push(Some(&tb.next_block())) {
+        for _ in 0..tb.symbols().div_ceil(3) {
+            if let Some(FileEvent::Done(f)) = rx.push(Some(&tb.next_block(384))) {
                 done = Some(f);
             }
         }
@@ -489,9 +533,7 @@ mod tests {
 
     #[test]
     fn too_large() {
-        let f = file(375 * MAX_SYMBOLS);
-        assert!(FileSender::new(&f, 384, 0).is_none());
-        assert!(FileSender::new(&f, 879, 0).is_some());
-        assert!(FileSender::new(&file(10), 9, 0).is_none());
+        assert!(FileSender::new(&file(MAX_OBJECT), 0).is_none());
+        assert!(FileSender::new(&file(MAX_OBJECT - 100), 0).is_some());
     }
 }

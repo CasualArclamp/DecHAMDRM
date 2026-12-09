@@ -1010,6 +1010,34 @@ EasyDRF, EasyPal and QSSTV with this signal.
 so it also changes a transmission in progress; the sound that is in the output
 buffer (up to 1.5 s) keeps the old level.
 
+### Mode change during a transmission (2026-12-09)
+
+- **File layer.** The fountain symbol is now 125 bytes (250 or 375 for large
+  files) in all modes, and a block carries 3 to 13 of them
+  (`docs/spec/superfile.md`). Before, the symbol size came from the code rate,
+  so a file was bound to one rate. The largest file is now 1.5 MB in all modes.
+  A repeat can use any mode.
+- **Transmitter.** `SuperTransmitter::set_mode` changes the mode between two
+  groups; with an interleaver it first sends `depth - 1` groups in the old mode.
+  The engine has `Command::SuperMode`; a click on a row of the mode table sends
+  it during a transmission. The job keeps the bytes that are still to send.
+- **Receiver.** The group decoder follows the header. For a change of the group
+  length (BPSK modes: 31 frames, others: 16) it tests a header of the other
+  length at the place where the last group ended.
+- Test `super_job_carries_a_file`: one file with the modes 6, 9 and 0.
+- The guard interval, the bandwidth and the OFDM mode cannot change without a
+  break: they change the symbol length or the carrier layout.
+
+Other changes of this date:
+
+- The window shows the SuperHAMDRM receiver from the first FAC or SuperTEST
+  message that names a mode. Before, it showed the HamDRM receiver until the
+  first group decoded: "4-QAM", from the FAC for legacy receivers.
+- *Reset* button below the receiver card (`Command::ResetRx`).
+- Waterfall text: our own renderer (`wftext::render`). Filled letters, edges made
+  smooth with the Scale2x rule, 16 rows of 200 ms: 3.2 s for all texts (EasyDRF's
+  way took up to 17 s and gave lines 23 Hz apart).
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.

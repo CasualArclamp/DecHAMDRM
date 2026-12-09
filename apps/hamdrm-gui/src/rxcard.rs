@@ -415,6 +415,8 @@ pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
 /// What the person asked for in the diversity part of the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiversityAction {
+    /// Drop the lock and search for a signal again.
+    Reset,
     /// Pick I/Q recordings and receive them.
     OpenIq,
     /// Add a recording to the ones in use.
@@ -494,6 +496,16 @@ pub fn diversity(
     }
     let live = d.is_some_and(|d| d.live);
     ui.horizontal_wrapped(|ui| {
+        if d.is_none()
+            && ui
+                .small_button("Reset")
+                .on_hover_text(
+                    "Drops the lock and searches for a signal again. Use it when the receiver has a false lock. A file in reception stays.",
+                )
+                .clicked()
+        {
+            action = Some(DiversityAction::Reset);
+        }
         if ui
             .small_button("Open I/Q…")
             .on_hover_text(

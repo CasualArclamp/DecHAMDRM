@@ -198,12 +198,12 @@ fn send_file(
         name: "test.bin".into(),
         data: rng.bytes(bytes),
     };
-    let mut sender = FileSender::new(&file, block, seed as u8).unwrap();
+    let mut sender = FileSender::new(&file, seed as u8).unwrap();
     let mut audio: Vec<f32> = vec![0.0; SAMPLE_RATE as usize / 2];
     for _ in 0..=groups {
         let mut payload = Vec::new();
         while payload.len() < tx.group_bytes() {
-            payload.extend(sender.next_block());
+            payload.extend(sender.next_block(block));
         }
         tx.push_group(&payload, &mut audio);
     }
@@ -214,7 +214,8 @@ fn send_file(
     let mut files = FileReceiver::new();
     let mut run = FileRun {
         file: None,
-        symbols: sender.symbols(),
+        // Blocks that carry the symbols of the file.
+        symbols: sender.symbols().div_ceil(sender.per_block(block)),
         sent: groups * per_group,
         good: 0,
         used: None,
@@ -351,7 +352,7 @@ fn short_guard_in_noise() {
 #[test]
 fn file_clean() {
     let (file, run) = send_file(6, 12_000, 8, None, 3, None);
-    assert_eq!(run.symbols, 14);
+    assert_eq!(run.symbols, 17);
     assert_eq!(run.file, Some(file));
 }
 

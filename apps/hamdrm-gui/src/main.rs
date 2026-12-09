@@ -368,6 +368,7 @@ impl App {
         );
         let wav = || rfd::FileDialog::new().add_filter("WAV recordings", &["wav"]);
         match rxcard::diversity(ui, self.view.diversity.as_ref(), self.iq_real_time) {
+            Some(rxcard::DiversityAction::Reset) => self.engine.send(Command::ResetRx),
             Some(rxcard::DiversityAction::OpenIq) => {
                 if let Some(paths) = wav().pick_files() {
                     self.open_iq(paths);
@@ -837,6 +838,10 @@ impl App {
                 .clicked()
             {
                 self.prefs.super_mode = i;
+                // A transmission in progress changes at the next group limit.
+                if self.view.tx.is_some() {
+                    self.engine.send(Command::SuperMode(i));
+                }
             }
         }
         if let Some(v) = snr
@@ -858,7 +863,7 @@ impl App {
         let (n, d) = v.ofdm.guard_ratio();
         ui.label(
             RichText::new(format!(
-                "Super {} · {} · guard {n}/{d}{} · {:.1} dB",
+                "Super {} · {} · guard {n}/{d}{} · {}",
                 v.mode,
                 LADDER[v.mode],
                 if v.depth > 1 {
@@ -866,7 +871,11 @@ impl App {
                 } else {
                     String::new()
                 },
-                v.snr_db
+                if v.snr_db.is_nan() {
+                    "waiting for the first group".to_string()
+                } else {
+                    format!("{:.1} dB", v.snr_db)
+                }
             ))
             .color(if fresh { GOOD } else { DIM }),
         );
@@ -893,7 +902,7 @@ impl App {
             let (good, lost) = v.file_blocks;
             ui.add(
                 egui::ProgressBar::new(have as f32 / need.max(1) as f32)
-                    .text(format!("{have} of {need} blocks  ({lost} lost)")),
+                    .text(format!("{have} of {need} parts  ({lost} blocks lost)")),
             );
             // As the engine counts: the missing blocks at the loss so far, plus one.
             let pass = (good as f64 / (good + lost).max(1) as f64).max(0.25);
@@ -902,7 +911,7 @@ impl App {
             if ui
                 .add_enabled(
                     !busy,
-                    egui::Button::new(format!("Ask for {ask} more blocks")).small(),
+                    egui::Button::new(format!("Ask for {ask} more parts")).small(),
                 )
                 .on_hover_text(
                     "Sends a short request in the mode of the file. The sender then \
@@ -1044,7 +1053,7 @@ impl App {
             let text = if sup_on {
                 let name = file_label(q);
                 match hamdrm_engine::super_estimate(&s, &sup, size as usize, name.len()) {
-                    Some((k, secs)) => format!("{name}  {size} B  {k} blocks  ~{secs:.0} s"),
+                    Some((k, secs)) => format!("{name}  {size} B  {k} parts  ~{secs:.0} s"),
                     None => format!("{name}  {size} B"),
                 }
             } else {
@@ -1099,19 +1108,14 @@ impl App {
                 ui.add(
                     egui::DragValue::new(&mut self.more_blocks)
                         .range(1..=4096)
-                        .suffix(" blocks"),
+                        .suffix(" parts"),
                 );
-                let same = sup.block(&s).is_some_and(|b| b.0 == sent.block_bytes);
                 let b = ui
-                    .add_enabled(!busy && same, egui::Button::new("Send more"))
+                    .add_enabled(!busy, egui::Button::new("Send more"))
                     .on_hover_text(format!(
-                        "New repair blocks of {} ({} sent, the file is {}). Any of them \
-                         helps a receiver that is not complete.",
+                        "New repair parts of {} ({} sent, the file is {}), in the mode that is set now. Any of them helps a receiver that is not complete.",
                         sent.name, sent.sent, sent.symbols
-                    ))
-                    .on_disabled_hover_text(
-                        "More blocks need a mode with the same code rate as the file.",
-                    );
+                    ));
                 if b.clicked() {
                     self.engine
                         .send(Command::SendSuperMore(self.more_blocks, s.clone(), sup));

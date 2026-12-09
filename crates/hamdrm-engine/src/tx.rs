@@ -107,8 +107,9 @@ impl SuperSettings {
     }
 }
 
-/// Where the blocks of a SuperHAMDRM transmission come from.
-pub(crate) type BlockSource = Box<dyn FnMut() -> Vec<u8> + Send>;
+/// Where the blocks of a SuperHAMDRM transmission come from: the argument is the
+/// size of the block in bytes (it changes with the mode).
+pub(crate) type BlockSource = Box<dyn FnMut(usize) -> Vec<u8> + Send>;
 
 const SILENCE: usize = 9600; // 200 ms before and after
 
@@ -125,6 +126,8 @@ enum Kind {
         tx: Box<SuperTransmitter>,
         queue: VecDeque<(BlockSource, usize)>,
         tail_sent: bool,
+        /// A mode to change to before the next group.
+        new_mode: Option<usize>,
     },
     Tune {
         phase: [f64; 3],
@@ -278,9 +281,22 @@ impl TxJob {
                 tx: Box::new(tx),
                 queue: sources.into_iter().filter(|q| q.1 > 0).collect(),
                 tail_sent: false,
+                new_mode: None,
             },
             total,
         ))
+    }
+
+    /// SuperHAMDRM: change to this mode at the next group limit. `false` if this
+    /// is not a SuperHAMDRM transmission.
+    pub fn set_super_mode(&mut self, mode: usize) -> bool {
+        match &mut self.kind {
+            Kind::Super { new_mode, .. } if mode < hamdrm_super::LADDER.len() => {
+                *new_mode = Some(mode);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn waterfall(text: &str, s: &TxSettings) -> Self {
@@ -403,11 +419,30 @@ impl TxJob {
                 tx,
                 queue,
                 tail_sent,
+                new_mode,
             } => {
+                if let Some(mode) = new_mode.take().filter(|_| !queue.is_empty()) {
+                    let old = tx.group_bytes();
+                    if tx.set_mode(mode, &mut self.buf) {
+                        // The groups still to send carry the same bytes.
+                        let new = tx.group_bytes();
+                        for q in queue.iter_mut() {
+                            q.1 = (q.1 * old).div_ceil(new);
+                        }
+                        let groups = queue.iter().map(|q| q.1).sum::<usize>() + tx.depth() - 1;
+                        let frame = tx.transmitter().config().msc.layout.mode.frame_samples();
+                        self.total = self.produced
+                            + self.buf.len()
+                            + groups * tx.layout().frames * frame
+                            + frame
+                            + SILENCE;
+                    }
+                }
                 if let Some((source, left)) = queue.front_mut() {
+                    let block = tx.layout().modcod.payload_bytes();
                     let mut payload = Vec::with_capacity(tx.group_bytes());
                     while payload.len() < tx.group_bytes() {
-                        payload.extend(source());
+                        payload.extend(source(block));
                     }
                     tx.push_group(&payload, &mut self.buf);
                     *left -= 1;
@@ -491,8 +526,8 @@ impl TxJob {
             let n = (max - out.len()).min(self.buf.len() - self.pos);
             out.extend_from_slice(&self.buf[self.pos..self.pos + n]);
             self.pos += n;
+            self.produced += n;
         }
-        self.produced += out.len();
         out
     }
 }
@@ -551,20 +586,27 @@ mod tests {
                 data: (0..9000u32).map(|i| (i * 31 % 251) as u8).collect(),
             },
         };
-        let mut sender = FileSender::new(&file, block, 7).unwrap();
+        let mut sender = FileSender::new(&file, 7).unwrap();
         let k = sender.symbols();
-        let groups = sup.groups_for(&s, k + k.div_ceil(4));
+        let groups = sup.groups_for(&s, (k + k.div_ceil(4)).div_ceil(sender.per_block(block)));
         let sources: Vec<(BlockSource, usize)> =
-            vec![(Box::new(move || sender.next_block()), groups)];
+            vec![(Box::new(move |b| sender.next_block(b)), groups)];
         let mut j = TxJob::super_groups(sources, &s, &sup).unwrap();
-        let total = j.total;
         let mut audio = Vec::new();
+        // The mode changes two times in the file: to a faster mode, then to a
+        // BPSK mode (its groups have another length).
+        let changes = [(400_000, 9), (1_000_000, 0)];
         while !j.finished() {
+            for (at, mode) in changes {
+                if (audio.len()..audio.len() + 4800).contains(&at) {
+                    assert!(j.set_super_mode(mode));
+                }
+            }
             let b = j.next_block(4800);
             assert!(!b.is_empty());
             audio.extend(b);
         }
-        assert_eq!(audio.len(), total);
+        assert_eq!(audio.len(), j.total);
         audio.extend(std::iter::repeat_n(0.0, 96_000));
 
         if let Some(path) = std::env::var_os("SUPER_WAV") {
@@ -601,9 +643,13 @@ mod tests {
         let mut rx = SuperReceiver::new(&ReceiverConfig::default());
         let mut files = FileReceiver::new();
         let mut got = None;
+        let mut modes = Vec::new();
         for chunk in audio.chunks(4800) {
             for ev in rx.push(chunk) {
                 let SuperEvent::Group(g) = ev else { continue };
+                if modes.last() != Some(&g.mode) {
+                    modes.push(g.mode);
+                }
                 for b in &g.blocks {
                     if let Some(FileEvent::Done(f)) = files.push(b.as_deref()) {
                         got = Some(f);
@@ -613,5 +659,6 @@ mod tests {
         }
         assert_eq!(rx.receiver().mode().guard(), Guard::Eighth);
         assert_eq!(got, Some(file));
+        assert_eq!(modes, [6, 9, 0]);
     }
 }

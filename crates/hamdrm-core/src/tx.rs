@@ -460,6 +460,32 @@ impl SuperTransmitter {
         self.enc.depth()
     }
 
+    /// Change the SuperHAMDRM mode, between two groups. With an interleaver over
+    /// groups this first sends `depth − 1` groups without data in the old mode
+    /// (the interleaver still holds cells of the last groups). The receiver
+    /// follows the group header. `false` for a mode that this layout cannot
+    /// carry; nothing changes then.
+    pub fn set_mode(&mut self, mode: usize, out: &mut Vec<f32>) -> bool {
+        if mode == self.enc.layout().mode {
+            return true;
+        }
+        let depth = self.enc.depth();
+        let Some(enc) = hamdrm_super::GroupEncoder::with_depth(mode, self.tx.msc_cells(), depth)
+        else {
+            return false;
+        };
+        for _ in 1..depth {
+            self.push_group(&[], out);
+        }
+        self.enc = enc;
+        if self.tx.config().clip.is_some() {
+            self.tx.set_clip(super_clip(mode));
+        }
+        let test = self.test;
+        self.set_test(test);
+        true
+    }
+
     /// End a transmission: with an interleaver over groups, `depth − 1` groups
     /// without data, then one more frame (pilots, FAC and cells without data: random
     /// QPSK). The
