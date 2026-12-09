@@ -145,11 +145,17 @@ impl CellMap {
                         CellType::FREQ_PILOT
                     };
                     let mut phase = i32::from(freq_pilots[pos].1);
-                    // Mode E: the first two frequency pilots are inverted on odd
-                    // symbols (DRM30's mode-D rule; EasyDRF CellMappingTable.cpp:379-402).
-                    if mode == Mode::E && pos != 2 && s % 2 == 1 {
-                        phase = (phase + 512) % 1024;
-                    }
+                    // A continuous tone: the phase of carrier k moves on by k·Tg/Tu
+                    // turns in each symbol. That is a whole number in modes A and B.
+                    // In mode E it is a half turn for the first two pilots: they are
+                    // inverted on odd symbols (DRM30's mode-D rule; EasyDRF
+                    // CellMappingTable.cpp:379-402). With the other guard intervals
+                    // of SuperHAMDRM the same rule gives other steps; where the turns
+                    // of a whole frame are not a whole number, the tone has one phase
+                    // step at each frame start.
+                    let turns_1024 = 1024 * k as i64 * mode.guard_len() as i64 * s as i64
+                        / mode.fft_size() as i64;
+                    phase = (i64::from(phase) + turns_1024).rem_euclid(1024) as i32;
                     pilots[idx] = polar_1024(PILOT_POWER.sqrt(), phase);
                 }
                 cells[idx] = ty;
@@ -248,8 +254,11 @@ fn polar_1024(amp: Real, phase: i32) -> Cplx {
 mod tests {
     use super::*;
     use crate::params::Bandwidth::*;
-    use crate::params::Mode::*;
     use crate::tables::NUM_FAC_CELLS;
+
+    const A: Mode = Mode::A;
+    const B: Mode = Mode::B;
+    const E: Mode = Mode::E;
 
     /// N_MUX per layout (phy.md §3.2, checked there against EasyDRF's streamlen table).
     #[test]

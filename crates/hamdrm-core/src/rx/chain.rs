@@ -49,6 +49,11 @@ pub struct ChainVisuals {
     pub snr_profile: Vec<(i32, Real)>,
     /// Carrier spacing, Hz.
     pub spacing_hz: Real,
+    /// SuperTEST: the BPSK part of the middle frequency pilot in the last symbols
+    /// (points at ±1 on the real axis when the carrier has a message).
+    pub test: Vec<Cplx>,
+    /// SuperTEST: the message carrier, when it is found.
+    pub test_state: Option<crate::testcarrier::TestState>,
 }
 
 /// Channel rows kept for the displays ([`ChainVisuals::chan_rows`]).
@@ -58,6 +63,9 @@ pub const CHAN_ROWS: usize = 64;
 pub(super) struct FrameEnd {
     /// Its FAC, `None` when the CRC failed.
     pub fac: Option<Fac>,
+    /// The FAC was a SuperTEST FAC in BPSK: the label, when it is complete. The
+    /// label characters in `fac` are empty then.
+    pub test_label: Option<Option<String>>,
     /// The FAC's equalised cells.
     pub fac_cells: Vec<EqCell>,
     /// Its MSC cells, when collected from symbol 0 on.
@@ -79,12 +87,18 @@ pub(super) struct ChainOutput {
     /// The frame alignment was lost while tracking (see `FrameSyncOutput`).
     pub alignment_lost: bool,
     pub frame_end: Option<FrameEnd>,
+    /// A SuperTEST message ended with this symbol.
+    pub test: Option<crate::testcarrier::TestMessage>,
+    /// This symbol is the last one of a frame (the frame alignment is known).
+    pub frame_last: bool,
 }
 
 pub(super) struct SymbolChain {
     map: Arc<CellMap>,
     ofdm: OfdmDemod,
     frame: FrameSync,
+    test: crate::testcarrier::TestCarrier,
+    test_fac: crate::testfac::TestFacAssembler,
     chanest: ChannelEstimator,
     cells: Vec<Cplx>,
     /// The most recent windows given to the channel estimator (samples, timing
@@ -121,7 +135,13 @@ impl SymbolChain {
         fac_dec.metric = cfg.metric;
         Self {
             ofdm: OfdmDemod::new(&map),
-            frame: FrameSync::new(&map),
+            frame: {
+                let mut f = FrameSync::new(&map);
+                f.set_averaged_monitor(cfg.pilot_lock);
+                f
+            },
+            test: crate::testcarrier::TestCarrier::new(&map),
+            test_fac: crate::testfac::TestFacAssembler::default(),
             chanest: ChannelEstimator::new(Arc::clone(&map)),
             cells: Vec::new(),
             recent: VecDeque::new(),
@@ -177,6 +197,14 @@ impl SymbolChain {
         self.frame.set_freq_time_constant(1.0);
     }
 
+    /// Start as a chain that has the lock already: the next symbol is symbol 0 of
+    /// a frame (after a change of the guard interval at a known frame).
+    pub fn start_aligned(&mut self) {
+        self.frame.start_aligned();
+        self.enter_tracking();
+        self.enter_timing_tracking();
+    }
+
     /// Called after a coarse SRO correction: restart both SRO estimators.
     pub fn reset_sro_estimate(&mut self) {
         self.frame.reset_sro_estimate();
@@ -229,11 +257,16 @@ impl SymbolChain {
             sro_estimate: None,
             alignment_lost: false,
             frame_end: None,
+            test: None,
+            frame_last: false,
         };
         // `mem::take` moves the scratch buffer out of `self` (leaving an empty Vec)
         // so `self` can be borrowed again below; it is put back afterwards.
         let mut cells = std::mem::take(&mut self.cells);
         self.ofdm.demodulate(&win.samples, &mut cells);
+        // SuperTEST: read the message carrier; while it is found, the cell goes on
+        // as a plain pilot.
+        out.test = self.test.process(&mut cells, win.shift);
         let fs = self.frame.process(&cells, win.shift);
         out.sro_estimate = fs.sro_estimate;
         out.alignment_lost = fs.alignment_lost;
@@ -247,6 +280,7 @@ impl SymbolChain {
             self.cells = cells;
             return out;
         }
+        out.frame_last = fs.symbol == self.map.symbols_per_frame - 1;
         if fs.id_changed {
             // Frame alignment changed: channel history and demapper are invalid.
             let mapping = self.chanest.msc_mapping;
@@ -264,6 +298,7 @@ impl SymbolChain {
             self.msc_gap = true;
             self.recent.clear();
         }
+        self.chanest.fac_bpsk = self.test.active();
         let eq = self.chanest.process(&cells, fs.symbol, win.shift);
         self.cells = cells;
         self.remember(win, fs.symbol);
@@ -342,6 +377,8 @@ impl SymbolChain {
         v.pds = pds;
         v.pds_axis = Some(axis);
         v.snr_profile = self.chanest.snr_profile();
+        v.test = self.test.points();
+        v.test_state = self.test.state();
         v
     }
 
@@ -379,9 +416,42 @@ impl SymbolChain {
             self.msc_gap = true;
             return None;
         }
-        let mut bits = Vec::new();
-        self.fac_dec.decode(&self.fac_cells, &mut bits);
-        let fac = Fac::decode(&bits);
+        // SuperTEST: while the message on the pilots is found, the FAC is in BPSK.
+        let mut test_label = None;
+        let fac = if self.test.active() {
+            crate::testfac::TestFac::decode(&self.fac_cells).map(|t| {
+                self.test_fac.push(&t);
+                test_label = Some(self.test_fac.label());
+                // The frames 13 to 15 announce a change of the guard interval, as
+                // the frame identity, protection bit and packet id of the HamDRM
+                // FAC do (`Fac::guard_note`).
+                let (frame, protection, packet_id) = if t.index >= 13 {
+                    (t.index - 13, u8::from(t.payload & 4 == 0), t.payload & 3)
+                } else {
+                    (t.index % 3, 1, 0)
+                };
+                // The mode: from the FAC of frame 9, or from the pilot message.
+                let mode = self
+                    .test_fac
+                    .mode
+                    .map(|m| m.0)
+                    .or(self.test.state().map(|s| s.message.mode));
+                Fac {
+                    frame,
+                    bandwidth: t.bandwidth,
+                    interleave: crate::params::Interleave::Short,
+                    qam: crate::params::Qam::Qam4,
+                    protection,
+                    service: crate::fac::Service::Data { packet_id },
+                    label: [0; 3],
+                    ext: mode.map_or(0, |m| crate::fac::EXT_SUPER | (m & 0x1F)),
+                }
+            })
+        } else {
+            let mut bits = Vec::new();
+            self.fac_dec.decode(&self.fac_cells, &mut bits);
+            Fac::decode(&bits)
+        };
         let fac_cells = self.fac_cells.clone();
         self.fac_cells.clear();
         let msc = (self.msc_collecting && self.msc_cells.len() == map.msc_cells_per_frame)
@@ -395,6 +465,7 @@ impl SymbolChain {
         self.msc_collecting = false;
         Some(FrameEnd {
             fac,
+            test_label,
             fac_cells,
             msc,
             msc_chan: std::mem::take(&mut self.msc_chan),

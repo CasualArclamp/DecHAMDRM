@@ -6,7 +6,7 @@
 //! r(τ) = exp(−2π²·σ²·Ts²·τ²), τ in OFDM symbols.
 
 use crate::cellmap::CellMap;
-use crate::params::{Mode, SAMPLE_RATE};
+use crate::params::{BaseMode, Mode, SAMPLE_RATE};
 use crate::{Cplx, Real};
 use decdrm_core::dsp::{iir1_c, iir1_lambda, levinson, linear_regression_slope};
 use std::collections::VecDeque;
@@ -21,9 +21,9 @@ const INIT_SNR_DB: Real = 25.0;
 fn params(mode: Mode) -> (usize, Real) {
     // (filter length in pilots, maximum σ in Hz). A and B as Dream; E samples the
     // channel every y·Ts = 4 · 20 ms = 80 ms like B (3 · 26.7 ms), so B's values.
-    match mode {
-        Mode::A => (5, 1.6 / 2.0),
-        Mode::B | Mode::E => (7, 2.7 / 2.0),
+    match mode.base() {
+        BaseMode::A => (5, 1.6 / 2.0),
+        BaseMode::B | BaseMode::E => (7, 2.7 / 2.0),
     }
 }
 

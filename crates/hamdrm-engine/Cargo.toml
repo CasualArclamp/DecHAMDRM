@@ -11,6 +11,7 @@ rust-version.workspace = true
 hamdrm-core.workspace = true
 decdrm-core.workspace = true
 hamdrm-data.workspace = true
+hamdrm-super.workspace = true
 hamdrm-voice.workspace = true
 hamdrm-neural = { workspace = true, optional = true }
 decdsss-audio.workspace = true

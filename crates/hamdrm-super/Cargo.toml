@@ -1,0 +1,17 @@
+[package]
+name = "hamdrm-super"
+description = "SuperHAMDRM: LDPC + BCH coded modulation on the HamDRM OFDM signal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+decsat-core.workspace = true
+decsat-fec.workspace = true
+num-complex.workspace = true
+
+[dev-dependencies]
+hamdrm-core.workspace = true
+decdrm-core.workspace = true

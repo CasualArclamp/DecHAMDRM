@@ -362,6 +362,799 @@ DRM1, DRM2 and the copies with added white noise do not change (at most one pack
 The shape comes from decisions, so it is too flat where a carrier has many errors.
 A shape from the cells of decoded blocks is a possible next step.
 
+## SuperHAMDRM (started 2026-12-08)
+
+New modes with a stronger chain, built from the ground up on the HamDRM OFDM signal.
+This replaces the plan in *Better-FEC modes* above.
+
+### Decisions (Rory, 2026-12-08)
+
+- **Home:** new modes in DecHAMDRM (crate `hamdrm-super`), same window and engine.
+- **Goal:** the lowest SNR threshold, and HF fading.
+- **FEC:** LDPC with an outer BCH code, bit-interleaved coded modulation (BICM).
+- **Signal:** the same pilots and FAC as HamDRM, but with a guard interval that the
+  operator can set, as in DVB-T.
+- **Link:** one-way, with repeats on request.
+- **File layer:** a fountain code in place of RS + BSR.
+- **Ladder:** BPSK and QPSK at low rates, 16-QAM and 64-QAM, a narrow option (500 Hz to
+  1 kHz) and a wide option (2.8 to 3 kHz).
+- **Receiver:** little CPU time when there are few errors and more iterations when a
+  block needs them; iterative channel estimation; a long interleaver of 4 to 8 s.
+
+### Plan
+
+1. [x] Codec for one block (`hamdrm-super`): Gray mapping, soft demapper, LDPC + BCH,
+   thresholds measured against the K = 7 code on the cell channel.
+2. [x] The ladder: 12 modes (`hamdrm_super::LADDER`).
+3. [x] Framing (`hamdrm_super::frame`): groups of whole OFDM frames with a strongly
+   coded header and a cell interleaver over the group; the mode number is also in
+   the FAC extension byte (`0xC0` + mode). `SuperTransmitter`, `SuperReceiver`.
+3a. [~] Synchronisation below the FAC threshold: the pilot lock
+   (`ReceiverConfig::pilot_lock`) is done and takes the chain to -2.5 dB. Open below
+   -3 dB in white noise: the robustness mode detection picks a wrong mode and the
+   frequency search finds nothing at -5 dB. The false alarms of the time-pilot
+   monitor are gone (see *Fading tests*).
+4. [x] Guard interval options (1/4, 1/8, 1/16, 1/32 of the useful symbol) with
+   detection in the receiver (see *Guard interval options*). Only the HamDRM guard
+   interval lets EasyPal and EasyDRF read the FAC.
+5. [x] Transmitter and receiver in `hamdrm-core`; loopback on the Watterson simulator
+   (see *Fading tests*).
+6. [-] Iterative channel estimation: decoded blocks become pilots, the block decodes
+   again. Measured and not built: a perfect second pass gains 0.2 dB at most (see
+   *Iterative channel estimation*).
+7. [x] Fountain code over the file (`hamdrm_data::fountain`, `superfile`); a repeat
+   request asks for a number of new symbols, not for named ones (see *The fountain
+   code*). The request has a format, but no program sends it yet (step 10).
+8. [ ] Narrow and wide layouts.
+9. [ ] The diversity receiver takes the new modes.
+12. [x] Cell interleaver over groups (see *Interleaver over groups*).
+10. [~] Window: done (see *The window*). Open: command line, interop check that
+    EasyDRF ignores the new modes.
+
+11. [x] Peak reduction in the transmitter (see *Peak reduction*).
+
+### The codec (step 1)
+
+The codes are the DVB-S2 and DVB-S2X short codes (16 200 bits, 17 rates from 1/4 to
+8/9, each with a BCH code that corrects 12 bit errors). The tables, the encoder and
+the layered min-sum decoder come from our DVB-S2 receiver DecSAT (`decsat-fec`, a git
+dependency on tag v1.9.0). The decoder stops when all checks are good: a clean block
+uses 0 iterations, and only a bad block uses the limit.
+
+One block is 16 200 BPSK cells, 8 100 QPSK cells, 4 050 16-QAM cells or 2 700 64-QAM
+cells. Mode B at 2.5 kHz has 530 MSC cells in a frame of 400 ms, so a QPSK block is
+15.3 frames (6.1 s). This is in line with the long interleaver.
+
+Measure: `cargo run --release -p hamdrm-super --example sweep -- awgn|fading [blocks]`.
+
+AWGN on the cells (2026-12-08, 100 blocks for each point, at most 1 % of blocks bad,
+0.25 dB grid; Es/N0 of a cell, without the pilot and guard overhead, which is the
+same for both chains):
+
+| HamDRM code | Bits/cell | Threshold | SuperHAMDRM code of like rate | Bits/cell | Threshold | Gain |
+|---|---|---|---|---|---|---|
+| 4-QAM 1/2 (ours) | 0.99 | 3.5 dB | QPSK 8/15 | 1.05 | 2.5 dB | 1.0 dB |
+| 4-QAM 3/5 | 1.18 | 5.0 dB | QPSK 3/5 | 1.18 | 3.0 dB | 2.0 dB |
+| 16-QAM prot 0 | 1.98 | 8.75 dB | 16-QAM 8/15 | 2.09 | 7.5 dB | 1.25 dB |
+| 16-QAM prot 1 | 2.47 | 10.5 dB | 16-QAM 2/3 | 2.63 | 9.0 dB | 1.5 dB |
+| 64-QAM prot 0 | 2.97 | 13.75 dB | 64-QAM 8/15 | 3.14 | 11.5 dB | 2.25 dB |
+| 64-QAM prot 1 | 3.55 | 15.0 dB | 64-QAM 3/5 | 3.54 | 12.75 dB | 2.25 dB |
+
+The new low end, which HamDRM does not have:
+
+| Code | Bits/cell | Threshold |
+|---|---|---|
+| QPSK 1/2 | 0.87 | 0.75 dB |
+| QPSK 1/3 | 0.65 | -0.75 dB |
+| QPSK 1/4 | 0.38 | -3.25 dB |
+| BPSK 1/3 | 0.32 | -3.75 dB |
+| BPSK 1/4 | 0.19 | -6.25 dB |
+
+Notes: the gain on AWGN is 1 to 2.25 dB at equal rate; the K = 7 code is good on
+AWGN. A larger gain is expected in fading, where the long code and the erasure
+handling count. Low rates on 16-QAM and 64-QAM are worse than QPSK at the same
+bits/cell, so the ladder uses QPSK up to about 1.3 bits/cell. The receiver's
+synchronisation, pilots and FAC must also work at the new low SNR; that is not in
+these figures.
+
+Rayleigh fading on each cell, known to the receiver (the limit of a long interleaver;
+60 blocks for each point):
+
+| HamDRM code | Bits/cell | Threshold | SuperHAMDRM code | Bits/cell | Threshold | Gain |
+|---|---|---|---|---|---|---|
+| 4-QAM 3/5 | 1.18 | 9.25 dB | QPSK 3/5 | 1.18 | 6.0 dB | 3.25 dB |
+| 16-QAM prot 0 | 1.98 | 11.75 dB | 16-QAM 8/15 | 2.09 | 10.0 dB | 1.75 dB |
+| 16-QAM prot 1 | 2.47 | 14.75 dB | 16-QAM 2/3 | 2.63 | 12.25 dB | 2.5 dB |
+| 64-QAM prot 0 | 2.97 | 15.5 dB | 64-QAM 8/15 | 3.14 | 14.0 dB | 1.5 dB |
+| 64-QAM prot 1 | 3.55 | 18.25 dB | 64-QAM 3/5 | 3.54 | 15.5 dB | 2.75 dB |
+
+BPSK 1/4 decodes at -5.25 dB and QPSK 1/4 at -2.25 dB in this fading.
+
+### The ladder and the groups (steps 2 and 3)
+
+| Mode | Code | Bits/cell | Bytes in a group | Group (mode B, 2.5 kHz) |
+|---|---|---|---|---|
+| 0 | BPSK 1/4 | 0.19 | 384 | 31 frames, 12.4 s |
+| 1 | QPSK 1/4 | 0.38 | 384 | 16 frames, 6.4 s |
+| 2 | QPSK 1/3 | 0.65 | 654 | 16 frames |
+| 3 | QPSK 1/2 | 0.87 | 879 | 16 frames |
+| 4 | QPSK 3/5 | 1.18 | 1194 | 16 frames |
+| 5 | QPSK 2/3 | 1.31 | 1329 | 16 frames |
+| 6 | 16-QAM 1/2 | 1.74 | 1758 | 16 frames |
+| 7 | 16-QAM 3/5 | 2.36 | 2388 | 16 frames |
+| 8 | 16-QAM 3/4 | 2.89 | 2928 | 16 frames |
+| 9 | 64-QAM 3/5 | 3.54 | 3582 | 16 frames |
+| 10 | 64-QAM 3/4 | 4.34 | 4392 | 16 frames |
+| 11 | 64-QAM 5/6 | 4.87 | 4932 | 16 frames |
+
+A **group** is a whole number of OFDM frames. It holds 8 100 data cells (16 200 for
+BPSK): one BPSK or QPSK block, two 16-QAM blocks or three 64-QAM blocks. All other
+cells of the group are header cells (380 of 8 480 in mode B at 2.5 kHz, 4 %).
+
+- The data cells go through an interleaver over the whole group (cell i to slot
+  a·i mod D, a near D/φ). A lost frame is erasures in all blocks of the group.
+- The header cells are spread evenly through the group. They carry a 7-bit word (the
+  mode number, two spare bits) in a Reed-Muller code of length 64, repeated and
+  scrambled. The receiver adds the repeats and uses a fast Hadamard transform.
+- The receiver tries each OFDM frame as the last one of a group. The header gives
+  the group start, the mode and the noise level. It then expects the next header one
+  group later and gives the lock up after three bad headers.
+- A group that the receiver joins late decodes with its first frames as erasures.
+  A sender puts one lead-in group first for the fast modes.
+- Frame-aligned groups cost about 6 % of the cells against free-running blocks.
+  In return the header is strong (it decodes at -5 dB with BPSK 1/4), lost frames are
+  simple, and the diversity combiner stays frame-based.
+
+The whole chain (`tests/superloop.rs`, audio with white noise, SNR in 2.5 kHz as for
+the HamDRM thresholds in *Milestones*; all blocks of 6 groups good, 0.5 dB steps):
+
+| Mode | Code | Threshold | HamDRM code of like rate | Threshold |
+|---|---|---|---|---|
+| 0 | BPSK 1/4 | -2.5 dB (receiver limit) | | |
+| 1 | QPSK 1/4 | -1.5 dB | | |
+| 2 | QPSK 1/3 | 0.5 dB | | |
+| 3 | QPSK 1/2 | 2.0 dB | 4-QAM 1/2 (ours) | 5.0 dB |
+| 4 | QPSK 3/5 | 4.5 dB | 4-QAM 3/5 | 6.0 dB |
+| 6 | 16-QAM 1/2 | 7.0 dB | | |
+| 7 | 16-QAM 3/5 | 9.5 dB | 16-QAM prot 0 | 10.0 dB |
+| 8 | 16-QAM 3/4 | 11.5 dB | 64-QAM prot 0 | 15.0 dB |
+| 9 | 64-QAM 3/5 | 14.0 dB | | |
+| 10 | 64-QAM 3/4 | 17.0 dB | | |
+| 11 | 64-QAM 5/6 | 18.5 dB | | |
+
+Modes 1 to 11 are within 0.5 dB of the cell thresholds plus 1.7 dB (the pilot and
+guard overhead). Mode 0 could work at -4.5 dB; the receiver stops it at -2.5 dB.
+
+**The pilot lock.** The HamDRM receiver goes from acquisition to tracking on a good
+FAC and starts again after bad ones. The FAC (4-QAM, K = 7 code, 8-bit CRC) fails
+below about 3 dB, so the first whole-chain sweep stopped at 1 to 2 dB for modes 0 to
+2. With `pilot_lock`, a frame whose FAC fails still counts for the lock: the frame
+synchronisation found its time pilots. `SuperReceiver` restarts the receiver when
+45 frames pass with no good FAC and no group header. A first FAC that names another
+bandwidth needs a second one, because one noise block in 256 passes the CRC. At
+-1 dB the receiver now decodes all blocks with no good FAC at all.
+
+### Guard interval options (step 4)
+
+A robustness mode is now a numerology (A, B or E: the useful symbol and the carrier
+spacing) with a guard interval: `Mode { base, guard }` in `params.rs`. `Mode::A`,
+`Mode::B` and `Mode::E` are the HamDRM modes. `Mode::with_guard` gives the other
+ones; `Mode::all_guards()` lists all 11.
+
+| Numerology | Guard, samples at 48 kHz | Guard, ms | Frame, ms | Data rate |
+|---|---|---|---|---|
+| A | 128 (HamDRM, 1/9) | 2.7 | 400 | 1.00 |
+| A | 288 (1/4) | 6.0 | 450 | 0.89 |
+| A | 72 (1/16) | 1.5 | 382.5 | 1.05 |
+| B | 256 (HamDRM, 1/4) | 5.3 | 400 | 1.00 |
+| B | 128 (1/8) | 2.7 | 360 | 1.11 |
+| B | 64 (1/16) | 1.3 | 340 | 1.18 |
+| B | 32 (1/32) | 0.7 | 330 | 1.21 |
+| E | 320 (HamDRM, 1/2) | 6.7 | 400 | 1.00 |
+| E | 160 (1/4) | 3.3 | 333.3 | 1.20 |
+| E | 80 (1/8) | 1.7 | 300 | 1.33 |
+| E | 40 (1/16) | 0.8 | 283.3 | 1.41 |
+
+The rules:
+
+- The cell map (pilots, FAC cells, MSC cells) is that of the numerology. It does not
+  change with the guard. A frame keeps its 15 or 20 symbols, so a shorter guard gives
+  a shorter frame. Use `Mode::frame_samples()`, not `SAMPLES_PER_FRAME`, for a
+  SuperHAMDRM signal.
+- A guard must be a multiple of 8 samples: the time synchronisation works on a grid
+  of 8 samples. Thus mode A has no 1/32 and mode E has no 1/32.
+- A guard within 25 % of the HamDRM one is not available (mode A: 1/8 against 1/9).
+  It gains nothing, and the receiver cannot tell 1296 samples from 1280.
+- The three frequency pilots stay continuous tones. The phase of carrier k moves on
+  by k·Tg/Tu turns in each symbol (`cellmap.rs`). For the HamDRM guards this rule
+  gives the known tables (a whole number in A and B, the sign change in E). Where
+  the turns of a whole frame are not a whole number, the tone has one phase step at
+  each frame start. The frequency tracking (`framesync.rs`) uses the same rule.
+- Only the HamDRM guard lets EasyPal and EasyDRF find the signal and read the FAC.
+
+**Detection.** `ReceiverConfig::search_guards` (set by `SuperReceiver`) makes the
+mode search try all 11 modes. The HamDRM search (the symbol-rate line of the guard
+correlation) is too weak for a short guard: the correlation is a narrow pulse in each
+symbol, and most of its energy is in the harmonics. The guard search adds the complex
+correlation coefficients by their position in the symbol of each candidate
+(`TimeSync::fold_scores`), over a window of up to 96 symbols. At the guard of the
+right candidate all coefficients have the same phase and add up. The mean is taken
+away, because a signal with the same useful symbol and another guard gives an equal
+level at all positions. The best score must be 3 times the second best. The HamDRM
+receiver does not use this search, so its behaviour is the same as before.
+
+**Results** (white noise, SNR in 2.5 kHz, mode B, 2.5 kHz layout):
+
+- All 11 modes decode in the clean loopback (`guard_options_clean_loopback`).
+- HamDRM guard and guard 1/8: the thresholds are those of the table above (mode 0 at
+  -2.5 dB, mode 1 at -1.5 dB).
+- Guard 1/16: the lock comes from about 0 dB (mode 1 loses the first group at 0 dB).
+- Guard 1/32: the lock comes from about 6 dB.
+
+A short guard is thus for the fast modes on a path with a short delay spread. For the
+low-SNR modes the HamDRM guard or 1/8 is the right one. Not done: a receiver setting
+that names the guard (then the lock does not need the search), and tests with
+multipath longer than the guard.
+
+`SuperTransmitter::push_tail` sends one more frame at the end of a transmission. The
+channel estimation of a frame needs the symbols after it; without the tail the last
+group can lose its last frame.
+
+### Fading tests (step 5)
+
+`tests/superloop.rs`, `fading_sweep`, and for the HamDRM modes `tests/loopback.rs`,
+`fading_sweep` (both `--ignored`). The channel is the Watterson model of DecDRM
+(`decdrm_core::channel`) on the audio. The channels are those of ITU-R F.1487, two
+paths of equal power:
+
+| Channel | Delay | Doppler spread |
+|---|---|---|
+| good | 0.5 ms | 0.1 Hz |
+| moderate | 1 ms | 0.5 Hz |
+| poor | 2 ms | 1 Hz |
+| flat | one path | 1 Hz |
+
+Mode B, 2.5 kHz, HamDRM guard. The SNR is the mean signal power to the noise in
+2.5 kHz. The figure is the SNR at which 90 % of the blocks (HamDRM: of the frames,
+long interleaver) are good, from a 2 dB grid: 40 groups (160 to 300 s) for
+SuperHAMDRM, 400 frames (160 s) for HamDRM, one channel seed.
+
+| SuperHAMDRM mode | Bits/cell | good | moderate | poor | flat |
+|---|---|---|---|---|---|
+| 0, BPSK 1/4 | 0.19 | -1.5 dB | -2.3 dB | -2.2 dB | -2.2 dB |
+| 1, QPSK 1/4 | 0.38 | 1.6 | 1.3 | 1.2 | 1.5 |
+| 3, QPSK 1/2 | 0.87 | 5.8 | 5.5 | 5.4 | 5.8 |
+| 5, QPSK 2/3 | 1.31 | 9.3 | 9.5 | 9.1 | 9.8 |
+| 6, 16-QAM 1/2 | 1.74 | 10.9 | 10.9 | 10.0 | 11.4 |
+| 8, 16-QAM 3/4 | 2.89 | 16.5 | 17.0 | 16.0 | 17.6 |
+| 10, 64-QAM 3/4 | 4.34 | 21.6 | 21.6 | 21.6 | 22.5 |
+
+| HamDRM code | Bits/cell | good | moderate | poor | flat |
+|---|---|---|---|---|---|
+| 4-QAM 1/2 (ours) | 0.99 | 7.8 dB | 8.8 dB | 8.5 dB | 9.2 dB |
+| 4-QAM 3/5 | 1.18 | 9.7 | 10.8 | 10.5 | 11.1 |
+| 16-QAM prot 0 | 1.98 | 12.9 | 13.8 | 13.5 | 13.8 |
+| 16-QAM prot 1 | 2.47 | 15.6 | 16.6 | 16.3 | 17.2 |
+| 64-QAM prot 0 | 2.97 | 17.8 | 18.8 | 18.0 | 19.4 |
+| 64-QAM prot 1 | 3.55 | 19.7 | 20.7 | 20.2 | 21.3 |
+
+What the figures show:
+
+- At a like rate SuperHAMDRM is 2 to 3.5 dB better on the poor channel: mode 3
+  against 4-QAM 1/2 (5.4 and 8.5 dB), mode 6 against 16-QAM prot 0 (10.0 and
+  13.5 dB), mode 8 against 64-QAM prot 0 (16.0 and 18.0 dB). Mode 5 has 11 % more
+  data than 4-QAM 3/5 and needs 1.4 dB less.
+- Modes 0 and 1 work 7 to 10 dB below the most robust HamDRM code.
+- SuperHAMDRM gets all blocks at a high SNR. The HamDRM 64-QAM codes give wrong
+  frames that pass as good at 20 dB on the poor channel (9 and 44 of 400).
+- The good channel is not easier than the poor one: its fades are 10 s long, longer
+  than a group. Only the fountain code (step 7) helps there.
+- The loss against the cell-fading limit (*The codec*, plus 1.7 dB) is about 2 dB
+  for modes 1 and 3. The parts of it are the channel estimation and the limited
+  length of a group. Iterative channel estimation (step 6) aims at the first part.
+
+**The averaged alignment monitor.** The first sweep showed a receiver fault. While
+it tracks, the frame synchronisation compares the symbol of the largest time-pilot
+correlation with the frame counter, and two wrong results in a row start a
+resynchronisation. In noise or in a fade the single correlations point at random
+symbols, so with `pilot_lock` the receiver resynchronised each few seconds and threw
+frames away (mode 0 at -2 dB on the poor channel: 81 times in 300 s, 15 of 40 blocks
+good). With `pilot_lock`, `FrameSync` now averages the correlation of each symbol
+position over frames (time constant 5 frames) and reports a lost alignment when the
+largest average is at a wrong symbol at the end of 4 successive frames. The same
+case now gives 40 of 40 blocks with 2 resynchronisations. The HamDRM receiver keeps
+its monitor. A true timing jump is found later than before (about 2 to 4 s); that
+is not tested yet with `pilot_lock`.
+
+Not done: more than one channel seed, the other guard intervals in fading, and
+multipath longer than the guard.
+
+### The fountain code (step 7)
+
+The format is in `docs/spec/superfile.md`. In short:
+
+- Each LDPC block carries one symbol of the file, with 7 bytes of header and a
+  CRC-16 (9 of 384 bytes for the smallest block).
+- The code is a systematic random linear code over GF(256). The first K symbols are
+  the file itself. All later symbols are random sums of all K source symbols.
+- The receiver needs any K good blocks (K + 1 in 0.4 % of the cases). It does not
+  matter which blocks the channel took.
+- The sender does not stop at the end of the file: it sends repair symbols. A
+  repeat is more repair symbols, and one repeat serves all receivers, each with
+  different losses.
+- The object has the file name and a CRC-32, so a wrong file does not pass.
+
+Why this code and not LT or Raptor codes: a file is 10 to 4096 symbols here, and
+for so few symbols LT codes need 5 to 20 % more symbols than K. The dense code
+needs none. Its cost is the Gaussian elimination, which the decoder does one symbol
+at a time. The worst case (4096 symbols of 375 bytes, repair symbols only) takes
+6.5 s in total; 1024 symbols take 0.2 s.
+
+One fault found on the way: the first coefficient generator was a xorshift
+register. It is linear over GF(2), so all coefficient vectors were in a space of 32
+dimensions and no file with more than 32 lost symbols was complete. The generator
+is now a multiply-and-shift mix, and a test with repair symbols only guards it.
+
+A file of 20 000 bytes (24 symbols) through the whole modem, mode B at 2.5 kHz,
+4 channel seeds (`file_sweep` in `tests/superloop.rs`). The figure is the number of
+blocks on the air when the file was complete, as a multiple of K:
+
+| Channel | Mode | 4 dB | 6 dB | 8 dB | 10 dB | 12 dB | 14 dB |
+|---|---|---|---|---|---|---|---|
+| good | 3, QPSK 1/2 | 1.48 | 1.17 | 1.03 | 1.00 | 1.00 | 1.00 |
+| poor | 3, QPSK 1/2 | 1.47 | 1.01 | 1.00 | 1.00 | 1.00 | 1.00 |
+| good | 6, 16-QAM 1/2 | no file | no file | 2.0 (3 of 4) | 1.44 | 1.17 | 1.02 |
+| poor | 6, 16-QAM 1/2 | no file | no file | 2.8 (1 of 4) | 1.21 | 1.00 | 1.00 |
+
+- In all 76 files that were complete, the receiver had K good blocks (K + 1 once).
+- The 90 % points of *Fading tests* are 5.8 and 5.4 dB for mode 3, 10.9 and
+  10.0 dB for mode 6. Below those points a file now costs air time and not a
+  failure: mode 3 at 4 dB needs 1.5 times the file.
+- On the good channel the long fades take whole groups. That is the case which
+  only the fountain code helps: mode 3 needs 1.17 times the file at 6 dB.
+- "No file" is within 3 times the file, the limit of the test.
+
+Not done: a program that sends a file or a repeat request (step 10); a display of
+the part of a picture that is there before the file is complete; objects above
+4096 symbols (1.5 MB at rate 1/4, 6.7 MB at rate 5/6).
+
+### Iterative channel estimation (step 6): measured, not built
+
+The idea: after the first decode, the known cells (header, decoded blocks, soft
+decisions of a failed block) are extra pilots. The error of the channel estimate at
+a cell is fitted from the cells around it, the cells are corrected, and the block
+decodes again.
+
+Before the build, a test measured the limit. The receiver got the true value of
+all cells of the group as the reference (a second pass cannot do better), and the
+correction ran on each group. 40 or 60 blocks for each point, mode B at 2.5 kHz,
+good blocks without and with the correction (window of 2 symbols and 3 carriers to
+each side):
+
+| Channel | Mode | SNR | First pass | With true cells |
+|---|---|---|---|---|
+| white noise | 3, QPSK 1/2 | 1.5 dB | 28 of 40 | 24 of 40 |
+| white noise | 6, 16-QAM 1/2 | 6.5 dB | 1 of 40 | 4 of 40 |
+| white noise | 8, 16-QAM 3/4 | 11 dB | 18 of 40 | 19 of 40 |
+| white noise | 10, 64-QAM 3/4 | 16.5 dB | 58 of 60 | 60 of 60 |
+| poor | 6, 16-QAM 1/2 | 9 dB | 20 of 40 | 22 of 40 |
+| poor | 8, 16-QAM 3/4 | 15 dB | 21 of 40 | 23 of 40 |
+| poor | 10, 64-QAM 3/4 | 20 dB | 26 of 60 | 30 of 60 |
+
+- The difference is within the spread of the test, or 0.2 dB at most (64-QAM on
+  the poor channel). Larger and smaller windows are not better; windows of fewer
+  than 20 cells are worse.
+- The reason: with the pilot lock the channel estimate is already good. Its error
+  is about 3 % of the noise power at a cell in white noise.
+- The chain in white noise is at the threshold of the code (mode 3: cells at about
+  0 dB Es/N0 at 1.75 dB SNR). There is no estimation loss to get back.
+- A real second pass has decisions in place of true cells and gains less. It also
+  needs the soft output of the LDPC decoder, which `decsat-fec` does not give out.
+- So the loss against the cell-fading limit in *Fading tests* is not the channel
+  estimate. It is the limited length of a group: a fade is a large part of the 6.4 s.
+  The fountain code helps there. A cell interleaver over more than one group is a
+  second way, and is not done.
+
+The amplitude of the channel estimate is 6 % low at 4 dB and 1 % high at 17 dB. A
+scalar correction from the true cells changes no result.
+
+The test code is not in the repository. `fading_sweep` now takes the channel name
+`awgn`, for the first-pass figures.
+
+### The window (step 10)
+
+Rory chose from 5 mockups (2026-12-09): the HamDRM / SuperHAMDRM switch on the
+transmit card, with the whole ladder below it, and a slider for the guard interval
+that shows the fraction as DVB-T does.
+
+- **Transmit card.** The switch keeps callsign, mode (A, B, E) and bandwidth, and
+  changes the rest. SuperHAMDRM shows: the guard slider (the guards of the
+  numerology from the shortest, as Tg/Tu with the length in ms), the share of
+  repair blocks (0 to 100 %), and the ladder. Each ladder row has the mode, the SNR
+  it works from (`hamdrm_super::THRESHOLD_DB`) and the speed. A line shows the SNR
+  that the receiver measures now; the modes above the line are green.
+- **Send more.** After a file, a number of blocks and a button send new repair
+  blocks of it. A request from a receiver sets the number.
+- **Receive.** The engine runs a `SuperReceiver` next to the HamDRM receiver on the
+  same audio. While groups come, the receiver card shows the SuperHAMDRM receiver:
+  mode, guard, the threshold of the mode, and an LDPC + BCH stage. *Receiving*
+  shows the newest blocks (good or lost), the file progress and the button "Ask
+  for N more blocks", which sends a request in the mode and guard of the file.
+- **Engine.** `Command::SendSuperFiles`, `SendSuperMore`, `SendSuperRequest`;
+  `View::superrx` and `View::super_sent`; `TxJob::super_groups`.
+
+Checked: an engine test sends a file through the job and the receiver (mode 6,
+guard 1/8). The window received a recording of that signal with noise at 7.6 dB
+unattended (`--super 6` shows the card in such a run) and saved the same file.
+The send path and the repeat are checked on a sound-card loop (VB-Audio cable A,
+no noise) with two engines, `cargo run --release -p hamdrm-engine --example
+super_loop`: A sends and stops at half of the blocks, B asks for more, A gets the
+request and sends that number, B saves a file equal to the one sent. Passed with
+mode 3 and guard 1/8, mode 6 and the HamDRM guard, mode 1 and guard 1/16.
+Not checked: the buttons themselves by hand (the test sends the same commands),
+a radio path, and a diversity (I/Q) input, which has no SuperHAMDRM receiver yet
+(step 9).
+
+### Peak reduction (step 11, 2026-12-09)
+
+An OFDM signal has peaks about 10 dB above its mean power. An SSB transmitter is
+limited by its peak power, so a lower peak lets the mean power go up.
+`hamdrm_core::tx::Clip` is clip and filter (Armstrong 2002) on each OFDM symbol:
+
+1. Clip the complex symbol at a level above the mean power.
+2. Go to the frequency domain. Remove all energy outside the carriers. Give the
+   pilot and FAC cells their exact values back.
+3. Divide the MSC cells by the factor that the clip made them smaller by (if not,
+   the receiver, which scales by the pilots, sees QAM points that are too small).
+4. Do steps 1 to 3 again, 8 times in all, because the filter lets peaks grow again.
+
+The receiver does not change. The signal stays in its band, and the pilots and the
+FAC are exact, so a HamDRM receiver synchronises as before. The MSC cells get a
+small error that the code corrects. The magnitude of the complex symbol is the
+envelope of the SSB signal, because all carriers are above 0 Hz.
+
+Measured with `papr_sweep` and `fading_sweep` in `tests/superloop.rs` (mode B,
+guard 1/8, white noise, peak after a 250 to 2950 Hz sideband filter, 8 passes).
+"Peak" is the level that the envelope is above for 1 sample in 10 000. Without the
+clip it is 9.4 dB, and the largest sample is about 11 dB.
+
+| Clip level | Peak | Largest | Peak gain |
+|---|---|---|---|
+| 8 dB | 8.4 dB | 8.8 dB | 1.0 dB |
+| 7 dB | 7.6 dB | 8.0 dB | 1.8 dB |
+| 6 dB | 6.9 dB | 7.7 dB | 2.5 dB |
+| 5 dB | 6.3 dB | 7.3 dB | 3.1 dB |
+| 4 dB | 5.9 dB | 7.2 dB | 3.5 dB |
+| 3 dB | 5.7 dB | 7.0 dB | 3.7 dB |
+
+Loss at the receiver (the move of the SNR where all blocks decode), in dB; "-" is
+no decode in the range of the test, and an empty cell is not measured:
+
+| Mode | 8 dB | 7 dB | 6 dB | 5 dB | 4 dB | 3 dB |
+|---|---|---|---|---|---|---|
+| 1, QPSK 1/4 | | | | 0.25 | 0.5 | |
+| 3, QPSK 1/2 | | 0 | 0 | 0.25 | 0.5 | 1.25 |
+| 4, QPSK 3/4 | | | 0 | 0.25 | | |
+| 6, 16-QAM 1/2 | | 0.25 | 0.25 | 0.5 | 1.5 | - |
+| 8, 16-QAM 3/4 | | 0.25 | 0.75 | 1.75 | - | - |
+| 10, 64-QAM 2/3 | 0.25 | 0.5 | 2.5 | - | - | - |
+| 11, 64-QAM 3/4 | 0 | 0.75 | | | | |
+
+The levels in use (`SUPER_CLIP_DB`): 5 dB for modes 0 to 3, 6 dB for modes 4 to 6,
+7 dB for modes 7 to 10, 8 dB for mode 11. The net gain (peak gain less the loss) is
+about 2.8 dB for modes 0 to 3, 2.2 dB for 4 to 6, 1.3 to 1.5 dB for 7 to 10 and
+0.9 dB for mode 11. The steps of the loss figures are 0.25 dB. Modes 0, 2, 5, 7
+and 9 have the level of a neighbour and are not measured.
+
+The peak reduction is on by default for the SuperHAMDRM modes; the window has the
+switch *Peaks: reduce* and the preference `super_clip`. The HamDRM modes do not use
+it (`TxConfig::clip` is there). The test `peak_reduction` found that the last frame
+of a transmission had equal data cells, which made one peak of 12.9 dB; that frame
+now has random QPSK cells.
+
+**Payload scrambler.** The cable loop in mode 10 found a second fault. A request
+block is 9 bytes and zero padding, so its code word was almost all zeros and
+almost all cells were the same point. The sender did not decode the request
+(modes 3 and 6 did decode, with a signal 4 dB too loud). `hamdrm_super::codec` now
+does an XOR of the payload with the sequence of the DVB-S2 baseband scrambler
+(1 + x¹⁴ + x¹⁵) before the BCH code, and after the decode. This changes the signal
+format of all SuperHAMDRM modes. The loop passes in modes 3, 10 and 11.
+
+**The TX button.** The window has a large red TX button below the voice card, and
+the switch *TX sends: Files / Voice* (preference `tx_source`). TX sends the file
+queue or starts the voice. The button says SEND or TALK as the switch is set; during a
+transmission it says STOP.
+
+**The transmit waterfall.** The engine wrote the waterfall rows when it put the
+samples into the output buffer (1.5 s). The rows were thus 1.5 s in front of the
+sound, they stopped 1.5 s before the end, and they came in steps as large as the
+steps in which the sound device takes its data. Each row now waits until its
+sound plays (a clock from the first sample of the transmission). The window flags
+`--send-after S`, `--output DEVICE` and `--fps` are for tests of this.
+
+**TX to file.** The button *TX to file…* writes the transmission of the queue
+into a WAV file (48 kHz, mono, 16 bit) with `Command::ToFile`; nothing goes to the
+sound output and nothing is keyed. It works for HamDRM and SuperHAMDRM files, not
+for voice. Test flags: `--send-after S --send-to FILE.wav`.
+
+Not checked: fading channels, and a real transmitter. The gain is real only if the
+operator sets the drive by the peak (ALC at its start). The audio path of the
+radio must not change the phase response much: a steep audio filter makes the
+peaks grow again in part.
+
+### Interleaver over groups (step 12, 2026-12-09)
+
+A group is 6.4 s in mode B at 2.5 kHz (12.4 s for BPSK), and a slow fade takes a
+large part of it. With a depth of D groups the data cells go through a
+convolutional interleaver, as the long interleaver of DRM does over frames (ES 201
+980 §7.6): the data cell in slot s of a group goes on the air s mod D groups later.
+
+- The cells of one code block are spread evenly over D groups.
+- The 2 spare bits of the group header name the depth: 1 (off), 2, 4 or 8 groups.
+  The receiver follows the header; there is no setting.
+- The header cells are not delayed, so the lock and the noise figure of each group
+  work as before. Each cell keeps the noise figure of the group that it was in on
+  the air.
+- A transmission ends with D − 1 groups without data. The receiver gives the
+  first blocks D − 1 groups after the lock.
+- A group that is lost as a whole is a step of the interleaver too: its cells are
+  erasures.
+- A request is sent with depth 1, because it is short.
+
+Measured with `SUPER_DEPTH=D` and `fading_sweep` (mode B, 2.5 kHz, HamDRM guard,
+100 groups; good blocks in percent):
+
+| Channel, mode | SNR | D = 1 | D = 2 | D = 4 | D = 8 |
+|---|---|---|---|---|---|
+| good, 1 (QPSK 1/4) | 1 dB | 79 | 84 | 93 | 96 |
+| | 2 dB | 85 | 94 | 97 | 100 |
+| | 4 dB | 98 | 100 | 100 | 100 |
+| good, 3 (QPSK 1/2) | 5 dB | 75 | 82 | 86 | 88 |
+| | 7 dB | 94 | 95 | 98 | 100 |
+| good, 6 (16-QAM 1/2) | 11 dB | 83 | 89 | 96 | 99.5 |
+| | 13 dB | 96 | 99 | 100 | 100 |
+| good, 10 (64-QAM 3/4) | 20 dB | 74 | 83 | 89 | 93 |
+| | 22 dB | 94 | 98 | 100 | 100 |
+| | 24 dB | 98 | 100 | 100 | 100 |
+| poor, 3 | 3 dB | 33 | 37 | 23 | 8 |
+| | 5 dB | 95 | 100 | 100 | 100 |
+| poor, 6 | 9 dB | 63 | 65 | 77 | 81 |
+| | 11 dB | 98.5 | 100 | 100 | 100 |
+
+The SNR for all blocks good goes down by 2 to 4 dB on the good channel (slow
+fading) with D = 4 and by 1 to 2 dB on the poor channel. Below the threshold of
+the code a deep interleaver gives fewer blocks (poor, mode 3, 3 dB): without it
+some groups come in a good moment. The fountain code makes use of such blocks, so
+for a signal below the threshold, depth 1 and more repair blocks can be better.
+
+The window has *Interleave: off / 13 s / 26 s / 51 s* (the span for the mode and
+layout); the default is 2 groups (preference `super_depth`). The cable loop passes
+with mode 3 depth 4, mode 10 depth 2 and mode 0 depth 2.
+
+Not checked: a radio path, and the moderate channel with fine SNR steps.
+
+### SuperTEST: pilot message and BPSK FAC (2026-12-09)
+
+A test of Rory's ideas: slow BPSK data on frequency pilots, as the TPS carriers
+of DVB-T, and a FAC in BPSK. The window has the transmit choice *SuperTEST* and
+a third constellation, *TEST*. Only DecHAMDRM reads these signals.
+
+**The message on the pilots** (`hamdrm_core::testcarrier`)
+
+- **The carriers** are the first and the last frequency pilot (725 Hz and
+  1850 Hz in the audio). The middle one (1475 Hz) stays a plain tone. The two
+  carriers have the same symbol; the receiver adds them.
+- **The tones stay.** The frequency search (ours and that of EasyDRF, which we
+  ported) needs three tones of about the same power, so pure BPSK is not possible
+  there. The pilot cell P becomes P·(1 + j·0.7·a), a = ±1: the tone as before,
+  and the BPSK symbol at 90° to it with half the power of the tone.
+- **The power of the BPSK part comes out of the data cells.** With the full
+  power of the tone, the blocks needed about 0.3 dB more. With half the power
+  the cost is about 0.1 dB.
+- **One bit is two OFDM symbols** in Manchester code, so the BPSK part has no
+  mean: 18.75 bit/s with the HamDRM guard of modes A and B.
+- **A message is 30 bits** (1.6 s): Barker code of 13 bits, mode (4 bits),
+  interleaver depth (2 bits), the frame of the group in which the message starts
+  (6 bits), CRC-5.
+- **The receiver** uses the mean of the last 8 symbols of each carrier as the
+  phase reference. It needs no channel estimate and no frame synchronisation.
+  When it has the message, it takes the BPSK part out of the cells, so the
+  stages after it get plain pilots.
+- **The message finds the groups** (`GroupDecoder::sync`,
+  `SuperReceiver::test_lock`): it gives the mode, the interleaver depth and the
+  place of a frame in the group. It replaces a group lock at another place only
+  after a bad header.
+
+**The FAC in BPSK** (`hamdrm_core::testfac`)
+
+- BPSK in the 45 FAC cells has room for 45 coded bits, and the HamDRM FAC has
+  48 bits. So the block is smaller: 20 bits in a linear (45, 20) code.
+- Content: frame in a cycle of 10 (4 bits), spectrum occupancy (1 bit), 7 bits
+  (frames 0 to 8: one character of the label; frame 9: mode and interleaver
+  depth), CRC-8.
+- The decoder compares the cells with all 2²⁰ code words.
+- The gain comes from the smaller block and this decoder. BPSK as such gives
+  nothing (a 4-QAM cell is two BPSK cells), and a rotation by π/4 gives nothing
+  in OFDM. The cells are ±1 on the real axis.
+- The receiver reads the BPSK FAC only while it has the message on the pilots.
+  Thus the first FACs of a transmission (about 3 s) are lost.
+
+**Measured** with `test_carrier_sweep` (mode B, 2.5 kHz, white noise, 30 groups):
+
+| Mode | SNR | Blocks, SuperTEST | Blocks, SuperHAMDRM | Messages | FAC BPSK | FAC 4-QAM |
+|---|---|---|---|---|---|---|
+| 1 | -2.5 dB | 0/30 | 1/30 | 22 % | 63 % | 0 % |
+| 1 | -2.0 dB | 16/30 | 27/30 | 44 % | 70 % | 1 % |
+| 1 | -1.5 dB | 24/30 | 28/30 | 48 % | 80 % | 1 % |
+| 1 | -1.0 dB | 28/30 | 30/30 | 67 % | 86 % | 1 % |
+| 1 | 0 dB | 30/30 | 30/30 | 77 % | 96 % | 4 % |
+| 1 | 2 dB | 30/30 | 30/30 | 99 % | 98 % | 45 % |
+| 3 | 2 dB | 30/30 | 30/30 | 98 % | 98 % | 44 % |
+| 3 | 4 dB | 30/30 | 30/30 | 100 % | 98 % | 94 % |
+
+- The BPSK FAC works about 5 dB lower than the 4-QAM FAC. The 2 % that it does
+  not reach are the FACs at the start.
+- The message lock changes no block count: the group header locks at a lower
+  SNR than the message.
+- The slowest modes lose 0.2 to 0.3 dB at their limit.
+- HF channels, mode 3: blocks 13/20 against 13/20 (good, 4 dB), 12/20 against
+  13/20 (poor, 4 dB), equal at 8 dB. Messages 59 to 95 %. BPSK FAC 89 to 96 %,
+  4-QAM FAC 48 to 86 %.
+
+Limits: the tones must be continuous (a guard interval that gives a phase step
+at each frame start is not possible). Not checked: mode E, a radio path, and
+EasyDRF, EasyPal and QSSTV with this signal.
+
+**TX level.** The window has a *TX level* slider below the TX button (0 to
+-30 dB). The engine applies it to the sound at the output (`Command::TxLevel`),
+so it also changes a transmission in progress; the sound that is in the output
+buffer (up to 1.5 s) keeps the old level.
+
+### Mode change during a transmission (2026-12-09)
+
+- **File layer.** The fountain symbol is now 125 bytes (250 or 375 for large
+  files) in all modes, and a block carries 3 to 13 of them
+  (`docs/spec/superfile.md`). Before, the symbol size came from the code rate,
+  so a file was bound to one rate. The largest file is now 1.5 MB in all modes.
+  A repeat can use any mode.
+- **Transmitter.** `SuperTransmitter::set_mode` changes the mode between two
+  groups; with an interleaver it first sends `depth - 1` groups in the old mode.
+  The engine has `Command::SuperMode`; a click on a row of the mode table sends
+  it during a transmission. The job keeps the bytes that are still to send.
+- **Receiver.** The group decoder follows the header. For a change of the group
+  length (BPSK modes: 31 frames, others: 16) it tests a header of the other
+  length at the place where the last group ended.
+- Test `super_job_carries_a_file`: one file with the modes 6, 9 and 0.
+- The guard interval, the bandwidth and the OFDM mode cannot change without a
+  break: they change the symbol length or the carrier layout.
+
+Other changes of this date:
+
+- The window shows the SuperHAMDRM receiver from the first FAC or SuperTEST
+  message that names a mode. Before, it showed the HamDRM receiver until the
+  first group decoded: "4-QAM", from the FAC for legacy receivers.
+- *Reset* button below the receiver card (`Command::ResetRx`).
+- Waterfall text: our own renderer (`wftext::render`). Filled letters, edges made
+  smooth with the Scale2x rule, 16 rows of 200 ms: 3.2 s for all texts (EasyDRF's
+  way took up to 17 s and gave lines 23 Hz apart).
+
+### Guard interval change during a transmission (2026-12-09)
+
+- **Without help the receiver is slow.** Measured: after a change of the guard
+  interval it kept the old timing for 7 s, and a new lock took 15 s or more.
+- **So the transmitter announces the change in the FAC** (`Fac::guard_note`). The
+  last two frames of a group and one more frame without data have the frame
+  identities 0, 1, 2 (the countdown) and the code of the new guard interval in
+  the protection bit and the packet id, which a SuperHAMDRM signal does not
+  use. The BPSK FAC of SuperTEST has the frame numbers 13, 14, 15 for this.
+- **The receiver changes at the same frame** (`Receiver::switch_guard`): it keeps
+  the frequency, the clock and the frame timing, and starts a symbol chain for
+  the new guard with the frame position known. Event
+  `ReceiverEvent::GuardChanged`.
+- **The interleaver over groups continues**, because the number of data cells in
+  a frame does not depend on the guard interval.
+- Test `guard_change`: three changes (1/4 to 1/8 to 1/4 to 1/16) in one
+  transmission, with and without interleaver, and with SuperTEST at 6 dB. No
+  block is lost.
+- One good FAC of the first two announcement frames is necessary. Without it,
+  or with only the last one, the receiver starts a new search.
+- `Command::SuperGuard`; the *Guard* slider sends it during a transmission. The
+  change occurs after the group that starts next.
+- **Mode shown from the FAC.** The window shows a new mode when two FACs in a
+  row name it, and not at the end of the group.
+- The bandwidth and the OFDM mode (A, B, E) still cannot change without a break.
+
+### TUNE in SuperTEST (2026-12-09)
+
+- With SuperTEST selected, *Tune* sends three continuous tones at the frequency
+  pilots. In each OFDM symbol period of the selected guard interval the first
+  and the last tone carry the SuperTEST message (mode, depth, frame offset 0),
+  as in a transmission (`testcarrier::TuneSignal`). With HamDRM or SuperHAMDRM
+  it sends the three plain tones of EasyDRF.
+- The OFDM receiver finds no symbol timing on three carriers. The message has
+  its own reader, `testcarrier::TuneReader`, which gets all input samples:
+  - Each tone: a Hann window of 256 samples, one value in 32 samples.
+  - The middle tone, as a mean over 22 ms, is the phase reference. A frequency
+    error thus has no effect.
+  - The reader tries each symbol length of the modes and guard intervals, and
+    each timing. It takes the pair with the largest message part.
+  - It adds the copies of the message in 5.2 s, then looks for the Barker code
+    and the CRC. The first message needs the same result in two tries (0.4 s
+    apart).
+- The window shows the result in the TEST diagram, and the log has one line.
+  `ReceiverEvent::Tune`.
+- Test `test_tune`: modes A, B, E with four guard intervals, to 0 dB, with
+  9 Hz of frequency offset. The message comes 3 s after the start. Plain tones
+  and noise give no message.
+- **Filter on the message.** With sharp steps between the symbols, the message
+  had sidebands over the whole band. The message now goes through a Hann filter
+  of one symbol, so a step is smooth over a half symbol on each side. The
+  sidebands stay in about 75 Hz of each tone (mode B). The centre of a symbol
+  keeps its full value; the reader still gets all messages at 0 dB.
+- On a tune signal the receiver now waits and starts no timing search (see
+  *Start of a transmission*), so there is no false lock.
+
+### Callsign in the pilot message (2026-12-09)
+
+- Each second pilot message carries one character of the callsign in place of
+  the mode: the mode bits 11 (the modes 12 to 15 do not exist), 4 bits for the
+  number of the character, 6 bits for the character (A to Z, 0 to 9, `/`, `-`,
+  and an end mark). The format is in `testcarrier.rs`.
+- A callsign of 6 characters needs 14 messages: 22 s in mode B.
+- The mode message, which also gives the group timing, now comes each 3.2 s and
+  not each 1.6 s.
+- Both readers collect the characters (`TestState::call_text`), and the window
+  shows the callsign below the mode. It is green when it is complete.
+- The tune reader adds only the copies of the mode message; it reads each
+  character one time.
+- Tests: `test_carrier` (a transmission) and `test_tune` (the tune signal, to
+  0 dB) get the complete callsign.
+
+### Start of a transmission: tune, then frames without data (2026-12-09)
+
+- Each SuperHAMDRM and SuperTEST transmission starts with one second of the
+  three frequency pilots alone, then 3 frames with pilots and FAC and no data,
+  then the first group (`SuperTransmitter::push_start`). In SuperTEST the tune
+  has the pilot message.
+- **The receiver waits on tones.** A tune before the data first made the result
+  worse: the timing search took a wrong lock on the tones. The tune reader now
+  compares the power between the tones with the power at the tones
+  (`TuneReader::fill`: 0.3 for a tune at 0 dB, 0.8 or more for OFDM). While it
+  sees tones alone, the receiver keeps the frequency and starts no timing
+  search. A plain TUNE thus gives no false lock now.
+- Measured (test `lead_in_sweep`, mode B, white noise, mode 1 = QPSK 1/4, blocks
+  of the first group that decode):
+
+  | SNR | no start | 1 s tune | 3 frames | 1 s tune + 3 frames |
+  |---|---|---|---|---|
+  | −2 dB | 0 of 24 | 0 of 24 | 3 of 24 | 19 of 24 |
+  | −1 dB | 7 of 24 | 22 of 24 | 17 of 24 | 24 of 24 |
+
+  At 0 dB and above all variants get the first group.
+- **The decision must be safe on a real channel.** In an acoustic test (speaker
+  to microphone) the receiver waited without end on an OFDM signal: the
+  channel had a dip at 1100 Hz, one of the two places of the measurement. Now
+  there are four places (750, 1875, 2062.5, 2250 Hz above the DC carrier) and
+  the strongest one counts; the wait is 4 s at most; and the timing search
+  starts new after the wait, without the samples of the tones. With a second
+  path of 0.9 times the level (dips at 1091 Hz, or 2182 Hz, or 686 and
+  2057 Hz) all first groups decode at 15 dB.
+- The start adds 2.2 s to a transmission in mode B.
+
+### Band-pass filter on the transmit signal (2026-12-09)
+
+- An OFDM symbol has a sharp start and end, so the signal has sidebands that
+  fall slowly: −16 dB at 120 Hz outside the band, −30 dB at 1500 Hz.
+- All OFDM transmit jobs (HamDRM files, voice, SuperHAMDRM, SuperTEST) now go
+  through `tx::BandFilter`: a linear-phase FIR with a Kaiser window, flat to one
+  carrier outside the band, then 60 dB down after 50 Hz. Measured: −62 dB at
+  120 Hz outside, below −100 dB at 600 Hz.
+- In the band the filter is a plain delay of 35 ms. The MER of a clean signal
+  with peak reduction stays near 14.7 dB (14.5 dB without the filter).
+- Tune and waterfall text do not go through the filter.
+- The receiver has no such filter of its own for this purpose; this is a
+  transmit change only.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.

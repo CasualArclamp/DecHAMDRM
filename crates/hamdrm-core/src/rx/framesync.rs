@@ -21,6 +21,14 @@ const SRO_EST_MIN_SYMBOLS: usize = 40;
 /// successive frames placing the time reference elsewhere mean the alignment is lost
 /// (e.g. the input lost or gained whole symbols).
 const MONITOR_MISMATCHES: usize = 2;
+/// The monitor for weak signals ([`FrameSync::set_averaged_monitor`]): the
+/// correlation of each symbol position is averaged over frames with this factor
+/// (a time constant of 5 frames), and the alignment is lost when the largest average
+/// is at a wrong position at the end of this many successive frames. In noise or in
+/// a fade the single correlations of the usual monitor point at random symbols, and
+/// two wrong ones in a row come every few seconds.
+const MONITOR_AVG_LAMBDA: Real = 0.8;
+const MONITOR_AVG_MISMATCHES: usize = 4;
 
 /// Frame-sync status for the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +78,8 @@ pub struct FrameSync {
     sym_counter: usize,
     /// Tracking monitor: successive frames with the time reference at another symbol.
     mismatches: usize,
+    /// The averaged monitor: the mean correlation of each symbol of the frame.
+    corr_avg: Option<Vec<Real>>,
     pub state: FrameSyncState,
     // Frequency tracking.
     pub track_freq: bool,
@@ -127,6 +137,7 @@ impl FrameSync {
             frame_sync_ok: false,
             sym_counter: 0,
             mismatches: 0,
+            corr_avg: None,
             state: FrameSyncState::Searching,
             track_freq: false,
             freq_pil,
@@ -153,7 +164,26 @@ impl FrameSync {
         }
         self.corr_hist.pop_front();
         self.corr_hist.push_back(corr);
-        if !self.acquisition {
+        if !self.acquisition
+            && let Some(avg) = self.corr_avg.as_mut()
+        {
+            let s = self.sym_counter;
+            avg[s] = MONITOR_AVG_LAMBDA * avg[s] + (1.0 - MONITOR_AVG_LAMBDA) * corr;
+            if s == self.ns - 1 {
+                // The end of a frame: the time pilots are in symbol 0.
+                let imax = avg
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map_or(0, |(i, _)| i);
+                if imax == 0 {
+                    self.mismatches = 0;
+                } else {
+                    self.mismatches += 1;
+                    alignment_lost = self.mismatches >= MONITOR_AVG_MISMATCHES;
+                }
+            }
+        } else if !self.acquisition {
             let (imax, _) = self
                 .corr_hist
                 .iter()
@@ -233,12 +263,11 @@ impl FrameSync {
                 if self.have_old {
                     est += prods[i];
                 }
-                // Mode E: the first two pilots alternate in sign every symbol.
-                self.old_pil[i] = if self.mode == Mode::E && i < 2 {
-                    -cur
-                } else {
-                    cur
-                };
+                // The pilot of the next symbol is k·Tg/Tu turns later (a whole
+                // number in modes A and B; in mode E the first two pilots alternate
+                // in sign).
+                let turns = k * self.mode.guard_len() as Real / self.n as Real;
+                self.old_pil[i] = cur * Cplx::from_polar(1.0, 2.0 * PI * turns.fract());
             }
             if self.have_old {
                 iir1_c(&mut self.freq_vec, est, self.lambda);
@@ -280,6 +309,20 @@ impl FrameSync {
         }
     }
 
+    /// Start in the tracking state: the next symbol is symbol 0 of a frame (the
+    /// caller knows the frame timing, from before a change of the guard
+    /// interval).
+    pub fn start_aligned(&mut self) {
+        self.init_frame_sync = false;
+        self.acquisition = false;
+        self.frame_sync_ok = true;
+        self.bad_frame_sync = false;
+        self.sym_counter = 0;
+        self.mismatches = 0;
+        self.have_old = false;
+        self.state = FrameSyncState::Locked;
+    }
+
     /// Adopt a new carrier layout (spectrum occupancy change) while keeping the
     /// frame alignment and frequency-tracking state.
     pub fn reconfigure(&mut self, map: &CellMap) {
@@ -298,8 +341,19 @@ impl FrameSync {
     }
 
     /// Stop re-checking frame alignment (tracking mode).
+    /// Use the averaged alignment monitor (for a receiver that keeps its lock
+    /// without a good FAC, on weak and fading signals).
+    pub fn set_averaged_monitor(&mut self, on: bool) {
+        self.corr_avg = on.then(|| vec![0.0; self.ns]);
+        self.mismatches = 0;
+    }
+
     pub fn stop_acquisition(&mut self) {
         self.acquisition = false;
+        self.mismatches = 0;
+        if let Some(avg) = self.corr_avg.as_mut() {
+            avg.fill(0.0);
+        }
     }
 
     /// Faster frequency averaging during acquisition.

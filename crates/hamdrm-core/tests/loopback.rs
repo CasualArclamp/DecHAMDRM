@@ -588,3 +588,63 @@ fn qam4_normal_protection_is_our_rate_half() {
         assert_eq!(o.trusted_wrong, 0);
     }
 }
+
+/// Frames received on the HF channels of ITU-R F.1487 (slow), for a comparison with
+/// the SuperHAMDRM modes (`superloop.rs`, `fading_sweep`, same channels and seed
+/// rule). Long interleaver, mode B, 2.5 kHz. `FADE_CHANNELS=poor,flat` and
+/// `FADE_SNR=10,20` choose a part of it.
+#[test]
+#[ignore]
+fn fading_sweep() {
+    let list = |k: &str, d: &str| -> Vec<String> {
+        std::env::var(k)
+            .unwrap_or_else(|_| d.to_string())
+            .split(',')
+            .map(str::to_string)
+            .collect()
+    };
+    let two = |delay_ms, spread| {
+        ChannelModel::custom(vec![
+            Path::new(0.0, 1.0, 0.0, spread),
+            Path::new(delay_ms, 1.0, 0.0, spread),
+        ])
+    };
+    let cases = [
+        (Qam::Qam4, 0),
+        (Qam::Qam4, 1),
+        (Qam::Qam16, 0),
+        (Qam::Qam16, 1),
+        (Qam::Qam64, 0),
+        (Qam::Qam64, 1),
+    ];
+    for ch in list("FADE_CHANNELS", "good,moderate,poor,flat") {
+        let model = match ch.as_str() {
+            "good" => two(0.5, 0.1),
+            "moderate" => two(1.0, 0.5),
+            "poor" => two(2.0, 1.0),
+            "flat" => ChannelModel::custom(vec![Path::new(0.0, 1.0, 0.0, 1.0)]),
+            _ => panic!("channel {ch}"),
+        };
+        for (qam, prot) in cases {
+            let c = cfg(Mode::B, Bandwidth::Wide, qam, prot, Interleave::Long);
+            for snr in list("FADE_SNR", "0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,34") {
+                let snr: Real = snr.parse().unwrap();
+                let imp = Impair {
+                    snr_db: Some(snr),
+                    model: Some(model.clone()),
+                    seed: 11,
+                    ..Default::default()
+                };
+                let frames = 400;
+                let o = run(&[(c, frames)], &imp);
+                eprintln!(
+                    "FADE {ch} {qam:?} p{prot}: {snr:.0} dB → {} of {frames} frames, {} wrong",
+                    o.matched[0], o.trusted_wrong
+                );
+                if o.matched[0] + ACQ_FRAMES + 2 >= frames {
+                    break;
+                }
+            }
+        }
+    }
+}

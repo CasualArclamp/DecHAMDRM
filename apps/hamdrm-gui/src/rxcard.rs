@@ -67,6 +67,19 @@ pub struct Extra<'a> {
     /// "good / bad" voice frames while a voice service is on.
     pub voice: Option<(u64, u64)>,
     pub heard: Option<&'a str>,
+    /// A SuperHAMDRM signal is in reception.
+    pub sup: Option<Super<'a>>,
+}
+
+/// The SuperHAMDRM receiver, for the card.
+pub struct Super<'a> {
+    /// Index in the ladder.
+    pub mode: usize,
+    /// LDPC iterations of the blocks of the last group.
+    pub iterations: &'a [usize],
+    /// Of the newest 12 blocks: good and lost.
+    pub good: usize,
+    pub lost: usize,
 }
 
 pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
@@ -81,9 +94,13 @@ pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
     };
 
     // ---- title bar: HamDRM · mode, and the bandwidth
-    let title = match st.mode.filter(|_| signal) {
-        Some(m) => format!("HamDRM · mode {m}"),
-        None => "HamDRM".to_string(),
+    let title = match (st.mode.filter(|_| signal), &x.sup) {
+        (Some(m), Some(_)) => {
+            let (n, d) = m.guard_ratio();
+            format!("Super · {:?} guard {n}/{d}", m.base())
+        }
+        (Some(m), None) => format!("HamDRM · mode {m}"),
+        (None, _) => "HamDRM".to_string(),
     };
     let bw = st
         .msc
@@ -135,20 +152,27 @@ pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
 
     // ---- the constellation and protection, big, and the margin
     let cfg = st.msc.filter(|_| signal);
-    let need = cfg.as_ref().map(needed_snr);
+    let need = match &x.sup {
+        // Mode 5 is the one threshold that was not measured.
+        Some(s) => Some((hamdrm_engine::THRESHOLD_DB[s.mode], s.mode != 5)),
+        None => cfg.as_ref().map(needed_snr),
+    };
     let margin = need
         .zip(st.snr_db)
         .filter(|_| locked)
         .map(|((n, _), s)| s - n);
     let mcol = margin_colour(margin);
     ui.horizontal(|ui| {
-        let name = cfg.map(|c| {
-            format!(
-                "{} {}",
-                c.qam,
-                if c.protection == 0 { "normal" } else { "low" }
-            )
-        });
+        let name = match &x.sup {
+            Some(s) => Some(hamdrm_engine::LADDER[s.mode].to_string()),
+            None => cfg.map(|c| {
+                format!(
+                    "{} {}",
+                    c.qam,
+                    if c.protection == 0 { "normal" } else { "low" }
+                )
+            }),
+        };
         ui.label(
             RichText::new(name.as_deref().unwrap_or("–"))
                 .monospace()
@@ -300,6 +324,28 @@ pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
             }
 
             // The MSC's FEC
+            if let Some(s) = &x.sup {
+                let most = s.iterations.iter().copied().max().unwrap_or(0);
+                let col = match (s.lost, most) {
+                    (l, _) if l * 4 > s.good + l => BAD,
+                    (l, _) if l > 0 => WARN,
+                    (_, m) if m > 30 => WARN,
+                    _ => GOOD,
+                };
+                stage(
+                    ui,
+                    col,
+                    "LDPC + BCH",
+                    format!(
+                        "iterations {:?} · last blocks: {} good, {} lost",
+                        s.iterations, s.good, s.lost
+                    ),
+                )
+                .on_hover_text(
+                    "The SuperHAMDRM code: an LDPC code of 16 200 bits with a BCH code                      that corrects 12 more errors. Iterations: the work for each block                      of the last group; 0 is a block that came in clean, and the limit                      is 100. A lost block costs nothing but time: the fountain code                      takes any other block in its place.",
+                );
+                return;
+            }
             match cfg {
                 Some(c) => {
                     let frames = st.msc_ok + st.msc_doubtful;
@@ -369,6 +415,8 @@ pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
 /// What the person asked for in the diversity part of the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiversityAction {
+    /// Drop the lock and search for a signal again.
+    Reset,
     /// Pick I/Q recordings and receive them.
     OpenIq,
     /// Add a recording to the ones in use.
@@ -448,6 +496,16 @@ pub fn diversity(
     }
     let live = d.is_some_and(|d| d.live);
     ui.horizontal_wrapped(|ui| {
+        if d.is_none()
+            && ui
+                .small_button("Reset")
+                .on_hover_text(
+                    "Drops the lock and searches for a signal again. Use it when the receiver has a false lock. A file in reception stays.",
+                )
+                .clicked()
+        {
+            action = Some(DiversityAction::Reset);
+        }
         if ui
             .small_button("Open I/Q…")
             .on_hover_text(

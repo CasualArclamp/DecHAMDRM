@@ -2,12 +2,9 @@
 //! receiver's waterfall, as EasyDRF's G / B / ID buttons do (`docs/spec/app.md` §6.1;
 //! EasyDRF `WFText.cpp`, 8×8 font from ChirpHel by DF6NM via `WFText.h`).
 //!
-//! Each of the 8 glyph rows (bottom row first, so the text reads upright on a
-//! waterfall scrolling downwards) is one IFFT block of N bins at 12000/N Hz spacing;
-//! a lit pixel column becomes a run of bins with a quadratic (chirp) phase that spreads
-//! the block's energy over time, which keeps the peak-to-average ratio low. The block
-//! is repeated `rep` times. EasyDRF computes at 12 kHz; we compute the same spectrum
-//! on a 4N-point IFFT at 48 kHz and shift it with a continuous mixer.
+//! The font is EasyDRF's. The renderer is our own ([`render`]): filled letters
+//! with smooth edges, 3.2 s for all texts. Any waterfall shows the text; no
+//! receiver decodes it.
 
 use crate::params::SAMPLE_RATE;
 use crate::{Cplx, Real};
@@ -124,65 +121,102 @@ fn pixel(c: u8, x: usize, y: usize) -> bool {
     FONT[i] >> ((7 - x) * 8 + y) & 1 == 1
 }
 
+/// Rows of the picture: the 8 rows of the font, made 2 times finer.
+const ROWS: usize = 16;
+/// Samples of one row at 48 kHz: 200 ms. The lines of a row are 5 Hz apart.
+const ROW_LEN: usize = 9600;
+/// Samples of the fade between two rows: 10 ms.
+const FADE: usize = 480;
+/// The text is from this frequency above carrier 0, Hz, and this wide.
+const LOW_HZ: Real = 80.0;
+const SPAN_HZ: Real = 2460.0;
+
+/// The text as a picture of 16 columns for each character and [`ROWS`] rows (row 0
+/// = top): the 8×8 font made 2 times finer with the Scale2x rule (A. Mazzoleni,
+/// 2001), which makes the diagonal edges smooth.
+fn bitmap(chars: &[u8]) -> Vec<Vec<bool>> {
+    let w = 8 * chars.len();
+    let at = |x: isize, y: isize| -> bool {
+        (0..w as isize).contains(&x)
+            && (0..8).contains(&y)
+            && pixel(chars[x as usize / 8], x as usize % 8, y as usize)
+    };
+    let mut out = vec![vec![false; 2 * w]; ROWS];
+    for y in 0..8isize {
+        for x in 0..w as isize {
+            let p = at(x, y);
+            let (a, b, c, d) = (at(x, y - 1), at(x + 1, y), at(x - 1, y), at(x, y + 1));
+            let (ux, uy) = (2 * x as usize, 2 * y as usize);
+            out[uy][ux] = if c == a && c != d && a != b { a } else { p };
+            out[uy][ux + 1] = if a == b && a != c && b != d { b } else { p };
+            out[uy + 1][ux] = if d == c && d != b && c != a { c } else { p };
+            out[uy + 1][ux + 1] = if b == d && b != a && d != c { d } else { p };
+        }
+    }
+    out
+}
+
 /// Render `text` (ASCII, at most 20 characters) as real 48 kHz audio for a carrier-0
-/// frequency `dc_freq` (the text then spans about dc+77 .. dc+2540 Hz), RMS `rms`.
+/// frequency `dc_freq` (the text then spans dc+80 .. dc+2540 Hz), RMS `rms`.
+///
+/// Our own renderer (EasyDRF repeats a block of 43 ms up to 50 times for each of 8
+/// rows: lines 23 Hz apart, and up to 17 s for a short text). Here each of the 16
+/// rows is one block of 200 ms: all lines of a lit pixel, 5 Hz apart, with random
+/// phases. A waterfall shows that as a filled area. The rows fade into each other
+/// in 10 ms, so there is no click. All texts take 3.2 s.
 pub fn render(text: &str, dc_freq: Real, rms: Real) -> Vec<f32> {
     let chars: Vec<u8> = text.bytes().take(MAX_CHARS).collect();
-    let r = chars.len().max(1);
-    let n = 512 + r.saturating_sub(9) * 8;
-    let out_len = (1.65 * n as f64) as usize;
-    let inp = 64 * r;
-    let start = 3 * inp / n + 18;
-    let rep = (100 / r).clamp(5, 50) + 1;
-    let n48 = 4 * n;
-    let mut fft = Fft::new(n48);
-    // Bin k (12 kHz grid) sits at 12000·k/N − 1640 Hz after EasyDRF's shift, then at
-    // +1225 + DC in its up-converter: net shift DC − 415 Hz.
-    let w = 2.0 * PI * (dc_freq - 415.0) / f64::from(SAMPLE_RATE);
-    let mut phase: Real = 0.0;
-    let mut out = Vec::with_capacity(8 * rep * n48);
-    let mut block = vec![Cplx::new(0.0, 0.0); n48];
-    for row in (0..8).rev() {
-        let pix: Vec<f64> = (0..8 * r)
-            .map(|i| {
-                if chars.get(i / 8).is_some_and(|&c| pixel(c, i % 8, row)) {
-                    1.0
-                } else {
-                    0.0
-                }
-            })
-            .collect();
+    let chars = if chars.is_empty() { vec![b' '] } else { chars };
+    let map = bitmap(&chars);
+    let cols = map[0].len();
+    let bin_hz = Real::from(SAMPLE_RATE) / ROW_LEN as Real;
+    let first = ((dc_freq + LOW_HZ) / bin_hz).round() as usize;
+    let bins = (SPAN_HZ / bin_hz).round() as usize;
+    let mut fft = Fft::new(ROW_LEN);
+    let mut block = vec![Cplx::new(0.0, 0.0); ROW_LEN];
+    let mut out = vec![0.0f64; ROWS * ROW_LEN + FADE];
+    let mut seed: u32 = 0x1234_5678;
+    // Bottom row first: the text reads upright on a waterfall that moves down.
+    for (r, row) in map.iter().rev().enumerate() {
         block.iter_mut().for_each(|v| *v = Cplx::new(0.0, 0.0));
-        for k in start..n - start {
-            let m = k - start;
-            if m >= out_len {
-                break;
-            }
-            let p = pix.get(m * inp / out_len).copied().unwrap_or(0.0);
-            if p > 0.0 {
-                let ph = PI * 8.0 * (k * k) as f64 / n as f64;
-                block[k] = Cplx::from_polar(p, ph);
+        for b in 0..bins {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if row[b * cols / bins] && first + b < ROW_LEN / 2 {
+                let ph = 2.0 * PI * Real::from(seed >> 8) / Real::from(1u32 << 24);
+                block[first + b] = Cplx::from_polar(1.0, ph);
             }
         }
         fft.inverse(&mut block);
-        for _ in 0..rep {
-            for v in &block {
-                out.push((v * Cplx::from_polar(1.0, phase)).re);
-                phase = (phase + w) % (2.0 * PI);
-            }
+        // The block is one period: it continues into the fade to the next row.
+        for t in 0..ROW_LEN + FADE {
+            let edge = t.min(ROW_LEN + FADE - 1 - t);
+            let g = if edge < FADE {
+                0.5 - 0.5 * (PI * (edge as Real + 0.5) / FADE as Real).cos()
+            } else {
+                1.0
+            };
+            out[r * ROW_LEN + t] += g * block[t % ROW_LEN].re;
         }
     }
-    let p = (out.iter().map(|v| v * v).sum::<f64>() / out.len().max(1) as f64).sqrt();
+    let p = (out.iter().map(|v| v * v).sum::<f64>() / out.len() as f64).sqrt();
     let g = if p > 0.0 { rms / p } else { 0.0 };
-    out.iter().map(|v| (v * g) as f32).collect()
+    // The phases are random: cut the few peaks at 3 times the RMS level of the
+    // loudest row (the rows with the most lit pixels).
+    let top = map
+        .iter()
+        .map(|row| row.iter().filter(|&&b| b).count())
+        .max()
+        .unwrap_or(0);
+    let lit = map.iter().flatten().filter(|&&b| b).count().max(1);
+    let limit = 3.0 * rms * (top as Real * ROWS as Real / lit as Real).sqrt();
+    out.iter()
+        .map(|v| (v * g).clamp(-limit, limit) as f32)
+        .collect()
 }
 
 /// Duration of `render(text, …)` in seconds.
-pub fn duration(text: &str) -> Real {
-    let r = text.len().clamp(1, MAX_CHARS);
-    let n = 512 + r.saturating_sub(9) * 8;
-    let rep = (100 / r).clamp(5, 50) + 1;
-    (8 * rep * n) as f64 / 12000.0
+pub fn duration(_text: &str) -> Real {
+    (ROWS * ROW_LEN + FADE) as Real / Real::from(SAMPLE_RATE)
 }
 
 #[cfg(test)]

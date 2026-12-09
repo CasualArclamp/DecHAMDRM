@@ -44,6 +44,20 @@ impl Waterfall {
             .collect()
     }
 
+    /// Put a row (dB) into the averaged spectrum. The engine calls this when it
+    /// shows the row: in a transmission that is later than [`Self::push`], because
+    /// the row waits for its sound.
+    pub fn average(&mut self, row_db: &[f32]) {
+        let pow = row_db.iter().map(|d| 10f32.powf(d / 10.0));
+        if self.avg.len() != row_db.len() {
+            self.avg = pow.collect();
+        } else {
+            for (a, p) in self.avg.iter_mut().zip(pow) {
+                *a = 0.85 * *a + 0.15 * p;
+            }
+        }
+    }
+
     pub fn push(&mut self, x: &[f32], rows: &mut Vec<Vec<f32>>) {
         for &v in x {
             self.hist.push(v);
@@ -63,13 +77,6 @@ impl Waterfall {
                 let keep = (MAX_HZ / BIN_HZ) as usize + 1;
                 let scale = 1.0 / (N as f32 * N as f32);
                 let pow: Vec<f32> = buf[..keep].iter().map(|c| c.norm_sqr() * scale).collect();
-                if self.avg.len() != keep {
-                    self.avg = pow.clone();
-                } else {
-                    for (a, p) in self.avg.iter_mut().zip(&pow) {
-                        *a = 0.85 * *a + 0.15 * p;
-                    }
-                }
                 rows.push(pow.iter().map(|p| 10.0 * (p + 1e-14).log10()).collect());
             }
         }

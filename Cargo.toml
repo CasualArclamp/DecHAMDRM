@@ -24,6 +24,10 @@ hamdrm-data = { path = "crates/hamdrm-data" }
 hamdrm-engine = { path = "crates/hamdrm-engine" }
 hamdrm-voice = { path = "crates/hamdrm-voice" }
 hamdrm-neural = { path = "crates/hamdrm-neural" }
+hamdrm-super = { path = "crates/hamdrm-super" }
+# LDPC + BCH (the DVB-S2 short codes), encoder and layered min-sum decoder, from DecSAT.
+decsat-core = { git = "https://github.com/CasualArclamp/DecSAT", tag = "v1.9.0" }
+decsat-fec = { git = "https://github.com/CasualArclamp/DecSAT", tag = "v1.9.0" }
 # Sound cards and transmitter keying (IC-7300 CI-V, FT-710, rigctld, DTR/RTS) from DecDSSS.
 decdsss-audio = { git = "https://github.com/CasualArclamp/DecDSSS", tag = "v0.0.9" }
 decdsss-rig = { git = "https://github.com/CasualArclamp/DecDSSS", tag = "v0.0.9" }

@@ -12,7 +12,7 @@ pub mod time_wiener;
 pub mod track;
 
 use crate::cellmap::{CellMap, DATA_CELL_POWER};
-use crate::params::{Mode, SAMPLE_RATE};
+use crate::params::{BaseMode, Mode, SAMPLE_RATE};
 use crate::{Cplx, Real};
 use decdrm_core::dsp::{iir1, iir1_lambda, levinson, sinc};
 use decdrm_core::fec::qam::{EqCell, Mapping};
@@ -36,9 +36,9 @@ pub const SNR_REF_BW_HZ: Real = 2500.0;
 /// Frequency Wiener filter length in pilots. Mode E (pilot spacing x = 1, Tg/Tu = 1/2)
 /// has the same normalised pilot spacing x·Tg/Tu as B (2 · 1/4), so it gets B's length.
 fn freq_wiener_len(mode: Mode) -> usize {
-    match mode {
-        Mode::A => 6,
-        Mode::B | Mode::E => 11,
+    match mode.base() {
+        BaseMode::A => 6,
+        BaseMode::B | BaseMode::E => 11,
     }
 }
 
@@ -108,6 +108,12 @@ pub struct ChannelEstimator {
     lam_fast: Real,
     lam_msc: Real,
     snr_fac_corr: Real,
+    /// SuperTEST: the FAC cells are BPSK (±1 on the real axis), not 4-QAM.
+    pub fac_bpsk: bool,
+    /// `fac_bpsk` at the last symbol, and the symbols to the new start of the
+    /// SNR estimate after it changed.
+    fac_bpsk_before: bool,
+    snr_restart: usize,
     snr_pil_corr: Real,
     sys_to_nom_bw: Real,
     // MSC quality.
@@ -168,6 +174,9 @@ impl ChannelEstimator {
             lam_fast: iir1_lambda(TICONST_SNREST_FAST, sym_rate),
             lam_msc: iir1_lambda(TICONST_SNREST_MSC, sym_rate),
             snr_fac_corr: map.avg_power_per_symbol / n_car as Real,
+            fac_bpsk: false,
+            fac_bpsk_before: false,
+            snr_restart: 0,
             snr_pil_corr: map.avg_scattered_pilot_power * n_car as Real / map.avg_power_per_symbol,
             sys_to_nom_bw: sys_bw / nom_bw,
             msc_mapping: None,
@@ -339,8 +348,13 @@ impl ChannelEstimator {
 
     fn update_quality(&mut self, map: &CellMap, cells: &[EqCell], s: usize) {
         let row = map.symbol_cells(s);
+        let bpsk = self.fac_bpsk;
         let min_dist4 = |c: Cplx| -> Real {
-            nearest_err(c.re, &QAM4).powi(2) + nearest_err(c.im, &QAM4).powi(2)
+            if bpsk {
+                (c.re.abs() - 1.0).powi(2) + c.im * c.im
+            } else {
+                nearest_err(c.re, &QAM4).powi(2) + nearest_err(c.im, &QAM4).powi(2)
+            }
         };
 
         // SNR from FAC decisions.
@@ -377,6 +391,20 @@ impl ChannelEstimator {
             self.fac_sig_sum += g;
             iir1(&mut self.noise_est, self.fac_noise_sum, self.lam_fast);
             iir1(&mut self.sig_est, self.fac_sig_sum, self.lam_fast);
+            // The FAC changed between 4-QAM and BPSK (the SuperTEST message was
+            // found): the noise from before the change is not noise. Start
+            // again from the first frame with the new rule; the slow mean took
+            // more than 30 s to forget a wrong start.
+            if bpsk != self.fac_bpsk_before {
+                self.fac_bpsk_before = bpsk;
+                self.snr_restart = self.fac_noise_sym.len();
+            } else if self.snr_restart > 0 {
+                self.snr_restart -= 1;
+                if self.snr_restart == 0 {
+                    self.noise_est = self.fac_noise_sum;
+                    self.sig_est = self.fac_sig_sum;
+                }
+            }
             self.snr_estimate = bound_snr(self.sig_est, self.noise_est) * self.snr_fac_corr;
             let nom = self.snr_estimate * self.sys_to_nom_bw;
             self.stats.snr_db = Some(if nom > 1.0 { 10.0 * nom.log10() } else { 0.0 });

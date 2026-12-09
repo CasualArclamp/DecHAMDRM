@@ -19,6 +19,8 @@ use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 /// Number of robustness-mode hypotheses.
+/// The HamDRM modes: the first candidates of the mode search, and its scores for
+/// the display.
 const NUM_MODES: usize = 3;
 /// Decimation factor of the correlation path (48 kHz → 6 kHz). Every Tu and Tg of
 /// the three modes is a multiple of 8.
@@ -40,6 +42,12 @@ const RM_RELIABILITY: Real = 6.0;
 /// estimation noise by √3.
 const RM_BLOCKS_LONG: usize = 48;
 const RM_RELIABILITY_LONG: Real = 5.0;
+/// The longer observation when the search includes the other guard intervals: two
+/// of them can have symbol lengths only 3 % apart (mode B, guards 1/16 and 1/32),
+/// and the symbol-rate lines of the two are apart only after about 50 symbols.
+const RM_BLOCKS_LONG_GUARDS: usize = 96;
+/// Required ratio between the best and the second-best score of the guard search.
+const RM_RELIABILITY_FOLD: Real = 3.0;
 /// Low-pass for the acquired timing (per candidate).
 const LAMBDA_START: Real = 0.99;
 /// Candidates further than this from the current estimate count as outliers.
@@ -117,11 +125,19 @@ pub struct TimeSync {
     mode_acq: bool,
     /// Normalised guard correlation of each mode, one value per evaluation (the
     /// last `rm_len_long` evaluations).
-    rm_buf: [VecDeque<Real>; NUM_MODES],
+    rm_buf: Vec<VecDeque<Real>>,
     /// Sliding DFT at each mode's symbol rate over the last `rm_len` / `rm_len_long`
     /// evaluations.
-    rm_acc: [Cplx; NUM_MODES],
-    rm_acc_long: [Cplx; NUM_MODES],
+    rm_acc: Vec<Cplx>,
+    rm_acc_long: Vec<Cplx>,
+    /// The modes that the mode search tries: the HamDRM ones, and with
+    /// [`Self::search_guards`] each of them with the other guard intervals.
+    candidates: Vec<Mode>,
+    /// With the guard search: for each candidate the guard correlations of the long
+    /// window, added up by their position in the candidate's symbol.
+    fold: Vec<Vec<Cplx>>,
+    /// The values in `fold`, to take them out again at the end of the window.
+    fold_buf: Vec<VecDeque<Cplx>>,
     /// Evaluations since mode detection (re)started (phase reference of the DFT).
     rm_count: usize,
     rm_len: usize,
@@ -176,9 +192,12 @@ impl TimeSync {
             dec_origin: 0,
             dec_active: false,
             mode_acq: true,
-            rm_buf: Default::default(),
-            rm_acc: [Cplx::new(0.0, 0.0); NUM_MODES],
-            rm_acc_long: [Cplx::new(0.0, 0.0); NUM_MODES],
+            rm_buf: vec![VecDeque::new(); NUM_MODES],
+            rm_acc: vec![Cplx::new(0.0, 0.0); NUM_MODES],
+            rm_acc_long: vec![Cplx::new(0.0, 0.0); NUM_MODES],
+            candidates: Mode::ALL.to_vec(),
+            fold: Vec::new(),
+            fold_buf: Vec::new(),
             rm_count: 0,
             rm_len: 0,
             rm_len_long: 0,
@@ -209,6 +228,31 @@ impl TimeSync {
         self.mode
     }
 
+    /// Let the mode search try each numerology with all guard intervals (for the
+    /// SuperHAMDRM modes) or only the HamDRM modes (the default).
+    pub fn search_guards(&mut self, all: bool) {
+        self.candidates = if all {
+            Mode::all_guards()
+        } else {
+            Mode::ALL.to_vec()
+        };
+        let n = self.candidates.len();
+        self.rm_buf = vec![VecDeque::new(); n];
+        self.rm_acc = vec![Cplx::new(0.0, 0.0); n];
+        self.rm_acc_long = vec![Cplx::new(0.0, 0.0); n];
+        self.fold = if all {
+            self.candidates
+                .iter()
+                .map(|&m| vec![Cplx::new(0.0, 0.0); geom(m).ts])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.fold_buf = vec![VecDeque::new(); self.fold.len()];
+        self.reset_mode_detection();
+        self.configure(self.mode);
+    }
+
     /// Switch the assumed robustness mode, restarting timing acquisition but keeping
     /// the sample history.
     pub fn configure(&mut self, mode: Mode) {
@@ -221,7 +265,12 @@ impl TimeSync {
             self.reset_mode_detection();
         }
         self.rm_len = rm_len;
-        self.rm_len_long = RM_BLOCKS_LONG * g.ts / STEP;
+        let long = if self.candidates.len() > NUM_MODES {
+            RM_BLOCKS_LONG_GUARDS
+        } else {
+            RM_BLOCKS_LONG
+        };
+        self.rm_len_long = long * g.ts / STEP;
         self.maxdet_len = g.ts / STEP;
         self.ma_len = (g.g / STEP).max(1);
         self.corr_av = vec![0.0; self.maxdet_len];
@@ -238,6 +287,31 @@ impl TimeSync {
         self.last_start = None;
     }
 
+    /// Change to `mode` (the same numerology with another guard interval) at a
+    /// symbol limit that the caller knows: the timing continues. The next window
+    /// has the same distance to the end of its guard interval as the last one,
+    /// but it does not start before the middle of the new guard.
+    pub fn switch_guard(&mut self, mode: Mode) {
+        let (old_guard, old_len) = (self.sym_len - self.fft_len, self.sym_len);
+        let (next, acq) = (self.next_start, self.timing_acq);
+        self.configure(mode);
+        self.timing_acq = acq;
+        self.first_timing = false;
+        let new_guard = self.sym_len - self.fft_len;
+        if let Some(next) = next {
+            // `next` is the window of the next symbol with the old guard; that
+            // symbol starts `early` samples before the end of its guard.
+            let start = next - old_guard as Real;
+            let keep = (new_guard / 2) as Real;
+            let early = if new_guard < old_guard { keep } else { 0.0 };
+            let _ = old_len;
+            self.next_start = Some(start + new_guard as Real - early.min(keep));
+            self.last_start = self
+                .next_start
+                .map(|s| s.round() as i64 - self.sym_len as i64);
+        }
+    }
+
     /// Restart everything including robustness-mode detection.
     pub fn restart(&mut self, mode: Mode) {
         self.mode_acq = true;
@@ -249,8 +323,14 @@ impl TimeSync {
         for b in &mut self.rm_buf {
             b.clear();
         }
-        self.rm_acc = [Cplx::new(0.0, 0.0); NUM_MODES];
-        self.rm_acc_long = [Cplx::new(0.0, 0.0); NUM_MODES];
+        self.rm_acc.fill(Cplx::new(0.0, 0.0));
+        self.rm_acc_long.fill(Cplx::new(0.0, 0.0));
+        for f in &mut self.fold {
+            f.fill(Cplx::new(0.0, 0.0));
+        }
+        for b in &mut self.fold_buf {
+            b.clear();
+        }
         self.rm_count = 0;
         self.rm_init = 0;
         self.rm_candidate = None;
@@ -321,17 +401,28 @@ impl TimeSync {
     }
 
     fn evaluate(&mut self, events: &mut Vec<TimeSyncEvent>) {
-        let geoms: [Geom; NUM_MODES] = Mode::ALL.map(geom);
+        let geoms: Vec<Geom> = self.candidates.iter().map(|&m| geom(m)).collect();
         let span = geoms.iter().map(|g| g.g + g.nu).max().unwrap_or(0);
-        let sel = self.mode.index();
+        // The mode in use; a mode that is not a candidate (set from outside) is
+        // measured too, as the last entry.
+        let mut geoms = geoms;
+        let sel = match self.candidates.iter().position(|&m| m == self.mode) {
+            Some(i) => i,
+            None => {
+                geoms.push(geom(self.mode));
+                geoms.len() - 1
+            }
+        };
+        let n_cand = self.candidates.len();
         let dec_end = self.dec_base + self.dec.len() as i64;
         if self.next_eval < self.dec_base {
             self.next_eval = self.dec_base;
         }
         while self.next_eval + span as i64 <= dec_end {
             let t = (self.next_eval - self.dec_base) as usize;
-            let mut metric = [0.0; NUM_MODES];
-            let mut rho = [0.0; NUM_MODES];
+            let mut metric = vec![0.0; geoms.len()];
+            let mut rho = vec![0.0; geoms.len()];
+            let mut coeff = vec![Cplx::new(0.0, 0.0); geoms.len()];
             for (m, g) in geoms.iter().enumerate() {
                 let mut c = Cplx::new(0.0, 0.0);
                 let mut p = 0.0;
@@ -344,13 +435,16 @@ impl TimeSync {
                 // ML timing metric (Dream) and the normalised correlation coefficient.
                 metric[m] = c.norm() - 0.5 * p;
                 rho[m] = if p > 0.0 { 2.0 * c.norm() / p } else { 0.0 };
+                if p > 0.0 {
+                    coeff[m] = c * (2.0 / p);
+                }
             }
 
             if self.mode_acq {
                 // Mode detection uses the normalised coefficient: the ML metric also
                 // carries the symbol-periodic power fluctuation of the pilots, which
                 // makes modes A and B (same 37.5 Hz symbol rate) hard to tell apart.
-                self.push_mode_values(&geoms, &rho);
+                self.push_mode_values(&geoms[..n_cand], &rho[..n_cand], &coeff[..n_cand]);
                 self.rm_init += 1;
                 if self.rm_init >= self.rm_len + RM_BLOCKS {
                     // Unlike Dream (first reliable result wins) require the same mode
@@ -394,7 +488,7 @@ impl TimeSync {
     }
 
     /// Add one normalised guard correlation per mode to the sliding DFTs.
-    fn push_mode_values(&mut self, geoms: &[Geom; NUM_MODES], rho: &[Real; NUM_MODES]) {
+    fn push_mode_values(&mut self, geoms: &[Geom], rho: &[Real], coeff: &[Cplx]) {
         // exp(-j2π·f·n) at each mode's symbol rate f = STEP/ts cycles per evaluation,
         // with the phase computed exactly from n mod ts.
         let phasor = |g: &Geom, n: usize| {
@@ -413,6 +507,15 @@ impl TimeSync {
                 let old = b[b.len() - 1 - self.rm_len];
                 self.rm_acc[m] -= old * phasor(g, n - self.rm_len);
             }
+            if let Some(f) = self.fold.get_mut(m) {
+                f[(n * STEP) % g.ts] += coeff[m];
+                let fb = &mut self.fold_buf[m];
+                fb.push_back(coeff[m]);
+                if fb.len() > self.rm_len_long {
+                    let old = fb.pop_front().unwrap_or_default();
+                    f[((n - self.rm_len_long) * STEP) % g.ts] -= old;
+                }
+            }
             if b.len() > self.rm_len_long {
                 let old = b.pop_front().unwrap_or(0.0);
                 self.rm_acc_long[m] -= old * phasor(g, n - self.rm_len_long);
@@ -428,20 +531,63 @@ impl TimeSync {
     /// threshold) on weak or narrow ones.
     fn detect_mode(&mut self) -> Option<(Mode, Real)> {
         let len = self.rm_buf[0].len();
-        let short: [Real; NUM_MODES] = self
+        if !self.fold.is_empty() {
+            let scores = self.fold_scores(len);
+            self.last_mode_scores.copy_from_slice(&scores[..NUM_MODES]);
+            return decide(&self.candidates, &scores, RM_RELIABILITY_FOLD);
+        }
+        let short: Vec<Real> = self
             .rm_acc
-            .map(|a| a.norm() / len.min(self.rm_len).max(1) as Real);
-        self.last_mode_scores = short;
-        if let Some(r) = decide(&short, RM_RELIABILITY) {
+            .iter()
+            .map(|a| a.norm() / len.min(self.rm_len).max(1) as Real)
+            .collect();
+        self.last_mode_scores.copy_from_slice(&short[..NUM_MODES]);
+        if let Some(r) = decide(&self.candidates, &short, RM_RELIABILITY) {
             return Some(r);
         }
         // The long window decides from 1.5× the short length on, over everything
         // observed so far.
         if 2 * len >= 3 * self.rm_len {
-            let long: [Real; NUM_MODES] = self.rm_acc_long.map(|a| a.norm() / len as Real);
-            return decide(&long, RM_RELIABILITY_LONG);
+            let long: Vec<Real> = self
+                .rm_acc_long
+                .iter()
+                .map(|a| a.norm() / len as Real)
+                .collect();
+            return decide(&self.candidates, &long, RM_RELIABILITY_LONG);
         }
         None
+    }
+
+    /// The scores of the guard search. The symbol-rate line of [`Self::detect_mode`]
+    /// is a weak measure for a short guard: its correlation is a narrow pulse in each
+    /// symbol, with most of its energy in the harmonics. Here the complex correlation
+    /// coefficients of `len` evaluations are added up by their position in the symbol
+    /// of each candidate. At the guard of the right candidate they all have the same
+    /// phase (2π · frequency offset · Tu) and add up; at all other places the phases
+    /// are random. The score is the largest magnitude of a guard-long part. The
+    /// factor √guard makes the noise of all candidates equal (a short correlation is
+    /// a noisy one).
+    fn fold_scores(&self, len: usize) -> Vec<Real> {
+        self.candidates
+            .iter()
+            .zip(&self.fold)
+            .map(|(&m, f)| {
+                let g = geom(m);
+                // A signal with the same useful part and another guard gives the
+                // same level at all positions: take the mean away.
+                let total: Cplx = f.iter().sum();
+                let mean = total * (g.g as Real / g.ts as Real);
+                let mut sum: Cplx = f[..g.g].iter().sum();
+                let mut best = (sum - mean).norm_sqr();
+                for i in 0..g.ts - 1 {
+                    sum += f[(i + g.g) % g.ts] - f[i];
+                    best = best.max((sum - mean).norm_sqr());
+                }
+                // `len · g / ts` values are in a part that is one guard long.
+                let n = (len * g.g) as Real / g.ts as Real;
+                best.sqrt() / n.max(1.0) * (g.g as Real).sqrt()
+            })
+            .collect()
     }
 
     fn timing_step(&mut self, v: Real, pos: i64) {
@@ -609,7 +755,7 @@ impl TimeSync {
 }
 
 /// Best mode and its ratio to the second best, if the ratio exceeds `threshold`.
-fn decide(scores: &[Real; NUM_MODES], threshold: Real) -> Option<(Mode, Real)> {
+fn decide(modes: &[Mode], scores: &[Real], threshold: Real) -> Option<(Mode, Real)> {
     let (best, &max) = scores
         .iter()
         .enumerate()
@@ -625,5 +771,5 @@ fn decide(scores: &[Real; NUM_MODES], threshold: Real) -> Option<(Mode, Real)> {
     } else {
         Real::INFINITY
     };
-    (rel > threshold).then(|| (Mode::ALL[best], rel))
+    (rel > threshold).then(|| (modes[best], rel))
 }

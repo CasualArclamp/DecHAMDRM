@@ -27,6 +27,7 @@ pub mod freqacq;
 pub mod input;
 mod mscdec;
 pub mod ofdm;
+pub mod superrx;
 pub mod timesync;
 
 pub use chain::{CHAN_ROWS, ChainVisuals};
@@ -116,6 +117,14 @@ pub struct ReceiverConfig {
     /// A diversity branch ([`diversity`]): every frame's equalised cells go out as
     /// [`ReceiverEvent::Cells`] and the MSC is not decoded here.
     pub frame_cells: bool,
+    /// Hold the lock on the pilots alone: a frame whose FAC fails still counts as a
+    /// good frame for the lock (the frame synchronisation found its time pilots). For
+    /// the SuperHAMDRM modes, which work below the FAC threshold; their receiver
+    /// restarts this one when no group header is found ([`superrx`]).
+    pub pilot_lock: bool,
+    /// Search for each mode with all guard intervals, not only the HamDRM ones (the
+    /// SuperHAMDRM modes can use a shorter guard).
+    pub search_guards: bool,
 }
 
 impl Default for ReceiverConfig {
@@ -129,6 +138,8 @@ impl Default for ReceiverConfig {
             metric: MSC_METRIC,
             iq: None,
             frame_cells: false,
+            pilot_lock: false,
+            search_guards: false,
         }
     }
 }
@@ -244,12 +255,33 @@ pub enum ReceiverEvent {
     Msc(MscFrame),
     /// A frame's equalised cells (only with [`ReceiverConfig::frame_cells`]).
     Cells(FrameCells),
+    /// A SuperTEST message (`crate::testcarrier`) that ended with a frame: the
+    /// time stamp is that of the last symbol of the frame (a [`FrameCells`] of the
+    /// same frame comes later, with a time stamp less than one frame after this).
+    Test {
+        message: crate::testcarrier::TestMessage,
+        time_s: Real,
+    },
+    /// The guard interval of the signal changed at a frame that the FAC named
+    /// (`Fac::guard_note`); the receiver changed with it and has the lock still.
+    /// One frame with the old guard (it has no data) is not given out.
+    GuardChanged {
+        old: Mode,
+        new: Mode,
+    },
+    /// A TUNE signal of SuperTEST (three carriers and no data): its message.
+    Tune {
+        message: crate::testcarrier::TestMessage,
+    },
     /// Synchronisation was lost; acquisition restarted.
     Restarted,
     /// The symbol timing jumped; timing and frame sync are re-acquired, keeping the
     /// frequency, mode, sample-rate correction and MSC configuration.
     Resynchronising,
 }
+
+/// The timing search waits on tones alone for this time at most.
+const TUNE_HOLD_S: Real = 4.0;
 
 /// Snapshot of the receiver's plot data (see [`Receiver::visuals`]).
 #[derive(Debug, Clone, Default)]
@@ -345,6 +377,15 @@ pub struct Receiver {
     state: RxState,
     symbols_without_fac: usize,
     bad_facs: usize,
+    /// A change of the guard interval that the FAC announced: the new mode, and
+    /// the frames that still end with the old guard.
+    guard_switch: Option<(Mode, u8)>,
+    /// Reads the SuperTEST message of a TUNE signal while there is no lock.
+    tune: crate::testcarrier::TuneReader,
+    /// The input is tones alone: the timing search waits.
+    tune_hold: bool,
+    /// Samples that the timing search waited on these tones.
+    tune_waited: usize,
     good_facs: usize,
     delayed_cnt: usize,
     delayed_done: bool,
@@ -388,12 +429,22 @@ impl Receiver {
             track_hz: 0.0,
             nco_phase: 0.0,
             mixed: Vec::new(),
-            timesync: TimeSync::new(mode),
+            timesync: {
+                let mut t = TimeSync::new(mode);
+                if cfg.search_guards {
+                    t.search_guards(true);
+                }
+                t
+            },
             chain: None,
             mode,
             state: RxState::Acquisition,
             symbols_without_fac: 0,
             bad_facs: 0,
+            guard_switch: None,
+            tune: crate::testcarrier::TuneReader::new(),
+            tune_hold: false,
+            tune_waited: 0,
             good_facs: 0,
             delayed_cnt: DELAYED_TRACKING_FACS,
             delayed_done: false,
@@ -419,6 +470,16 @@ impl Receiver {
         &self.cfg
     }
 
+    /// The SuperTEST message that the tune reader has (`testcarrier::TuneReader`).
+    pub fn tune_state(&self) -> Option<crate::testcarrier::TestState> {
+        self.tune.state()
+    }
+
+    /// `testcarrier::TuneReader::fill` of the input.
+    pub fn tune_fill(&self) -> Real {
+        self.tune.fill()
+    }
+
     pub fn status(&self) -> &RxStatus {
         &self.status
     }
@@ -438,8 +499,19 @@ impl Receiver {
             }
             _ => None,
         };
+        let mut chain = self.chain.as_ref().map(|c| c.visuals()).unwrap_or_default();
+        // The tune reader gives the TEST diagram when the chain has no message.
+        // On a TUNE signal the chain reads a message now and then, with a timing
+        // that is not correct: the reader also wins when it has many more
+        // results (it has four in the time of one message).
+        if let Some(state) = self.tune.state()
+            && chain.test_state.is_none_or(|c| state.good > 8 * c.good)
+        {
+            chain.test = self.tune.points().to_vec();
+            chain.test_state = Some(state);
+        }
         Visuals {
-            chain: self.chain.as_ref().map(|c| c.visuals()).unwrap_or_default(),
+            chain,
             spectrum_db: self.spectrum.db(),
             spectrum_bin_hz: InputSpectrum::bin_hz(),
             dc_hz,
@@ -455,6 +527,11 @@ impl Receiver {
             .unwrap_or_default()
     }
 
+    /// The robustness mode (with its guard interval) that the receiver uses now.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
     /// Latest robustness-mode detection scores (A, B, E), for diagnostics.
     pub fn mode_scores(&self) -> [Real; 3] {
         self.timesync.last_mode_scores
@@ -462,6 +539,7 @@ impl Receiver {
 
     /// Restart acquisition from scratch (e.g. after retuning).
     pub fn restart(&mut self) {
+        self.guard_switch = None;
         self.set_sro(self.sro_good);
         self.acq = Some(FreqAcquisition::new(self.cfg.dc_search));
         self.acq_power = None;
@@ -523,6 +601,17 @@ impl Receiver {
         self.input.process(chunk, &mut self.conv);
         self.samples_in += (chunk.len() / self.cfg.channels.max(1)) as i64;
         self.spectrum.push(&self.conv);
+        // A TUNE signal gives no lock: its message has its own reader, which
+        // gets all samples (the receiver starts again and again on such a
+        // signal, and a FAC with errors can pass its CRC there).
+        if self.tune.push(&self.conv, self.dc_hz)
+            && let Some(state) = self.tune.state()
+            && state.good == 1
+        {
+            self.events.push(ReceiverEvent::Tune {
+                message: state.message,
+            });
+        }
         self.res.clear();
         let fs = Real::from(SAMPLE_RATE);
         let sro = self.sro_hz.clamp(-MAX_SRO_HZ, MAX_SRO_HZ);
@@ -573,6 +662,35 @@ impl Receiver {
 
     /// Mix the DC carrier to 0 Hz and run time sync and the symbol chain.
     fn feed_baseband(&mut self, samples: &[Cplx]) {
+        // Three tones and no OFDM signal (a TUNE, or the tune at the start of a
+        // SuperHAMDRM transmission): the timing search gets a wrong result
+        // there, and the data then starts without a lock. Wait for the OFDM
+        // signal, with the frequency that the tones gave.
+        let tones = self.tune.tones_only();
+        if !tones {
+            self.tune_waited = 0;
+        }
+        // Not without end: if the decision is wrong on some channel, the
+        // search starts after `TUNE_HOLD_S` as it did before.
+        let limit = (TUNE_HOLD_S * Real::from(SAMPLE_RATE)) as usize;
+        if self.state == RxState::Acquisition && tones && self.tune_waited < limit {
+            self.tune_waited += samples.len();
+            if !self.tune_hold {
+                self.tune_hold = true;
+                self.resync();
+            }
+            return;
+        }
+        if self.tune_hold {
+            self.tune_hold = false;
+            // A new timing search without the samples of the tones: they agree
+            // with each guard interval, so the search took the longest one.
+            let mut t = TimeSync::new(self.mode);
+            if self.cfg.search_guards {
+                t.search_guards(true);
+            }
+            self.timesync = t;
+        }
         // `samples` end at the input position `samples_in` (the resampler's ratio is
         // within 0.2 % of one, and its delay is the same for every receiver).
         let mut at = self.samples_in - samples.len() as i64;
@@ -641,7 +759,10 @@ impl Receiver {
             return;
         };
         let out = chain.process(&win);
-        if out.alignment_lost && self.state == RxState::Locked && self.bad_facs >= 1 {
+        if out.alignment_lost
+            && self.state == RxState::Locked
+            && (self.bad_facs >= 1 || self.cfg.pilot_lock)
+        {
             self.resync();
             self.events.push(ReceiverEvent::Resynchronising);
             return;
@@ -699,9 +820,27 @@ impl Receiver {
         if sro_delta != 0.0 {
             self.set_sro(self.sro_hz + sro_delta);
         }
+        if let Some(message) = out.test.filter(|_| out.frame_last) {
+            let time_s = (win.start + self.bb_to_input) as Real / Real::from(SAMPLE_RATE);
+            self.events.push(ReceiverEvent::Test { message, time_s });
+        }
+        let frame_last = out.frame_last;
         if let Some(fe) = out.frame_end {
             let time_s = (win.start + self.bb_to_input) as Real / Real::from(SAMPLE_RATE);
             self.on_frame_end(fe, time_s);
+        }
+        // A change of the guard interval that the FAC announced: after the last
+        // symbol of the last frame with the old guard.
+        if frame_last
+            && self.acq.is_none()
+            && let Some((mode, frames)) = self.guard_switch.as_mut()
+        {
+            *frames -= 1;
+            if *frames == 0 {
+                let mode = *mode;
+                self.switch_guard(mode);
+                return;
+            }
         }
         if self.state == RxState::Acquisition && self.acq.is_none() {
             self.symbols_without_fac += 1;
@@ -723,6 +862,7 @@ impl Receiver {
     fn on_frame_end(&mut self, fe: FrameEnd, time_s: Real) {
         let FrameEnd {
             fac,
+            test_label,
             fac_cells,
             msc,
             msc_chan,
@@ -746,10 +886,34 @@ impl Receiver {
         }
         match fac {
             Some(f) => {
+                // SuperHAMDRM: the guard interval changes soon.
+                if let Some((guard, after)) = f.guard_note()
+                    && let Some(mode) = self.mode.with_guard(guard)
+                    && mode.symbol_len() != self.mode.symbol_len()
+                    && self.guard_switch.is_none()
+                    && self.state == RxState::Locked
+                {
+                    if after >= 1 {
+                        // This FAC comes out less than one frame after its
+                        // frame: `after` frames still end with the old guard.
+                        self.guard_switch = Some((mode, after));
+                    } else {
+                        // Too late for a change at the frame: search again.
+                        self.restart();
+                        self.events.push(ReceiverEvent::Restarted);
+                        return;
+                    }
+                }
                 self.status.fac_ok += 1;
                 self.on_good_fac();
-                self.labels.push(&f);
-                let label = self.labels.label();
+                let label = match test_label {
+                    // A SuperTEST FAC has its own label.
+                    Some(l) => l,
+                    None => {
+                        self.labels.push(&f);
+                        self.labels.label()
+                    }
+                };
                 if label.is_some() {
                     self.status.label.clone_from(&label);
                 }
@@ -758,7 +922,11 @@ impl Receiver {
             None => {
                 self.status.fac_bad += 1;
                 self.events.push(ReceiverEvent::FacError);
-                self.on_bad_fac();
+                if self.cfg.pilot_lock {
+                    self.on_good_fac();
+                } else {
+                    self.on_bad_fac();
+                }
             }
         }
         if self.acq.is_some() || self.chain.is_none() {
@@ -768,6 +936,18 @@ impl Receiver {
         let current = self.msc.as_ref().map(|m| m.config());
         let adopt = match (current, fac_cfg) {
             (_, None) => None,
+            // With the pilot lock the receiver works where most FACs fail, and one
+            // noise block in 256 passes the 8-bit CRC: a first FAC that names another
+            // bandwidth than the one in use needs a second one too.
+            (None, Some(c))
+                if self.cfg.pilot_lock
+                    && self.pending_cfg != Some(c)
+                    && self.chain.as_ref().map(SymbolChain::bandwidth)
+                        != Some(c.layout.bandwidth) =>
+            {
+                self.pending_cfg = Some(c);
+                return;
+            }
             (None, Some(c)) => Some(c),
             (Some(cur), Some(c)) if cur == c => None,
             (Some(_), Some(c)) if self.pending_cfg == Some(c) => Some(c),
@@ -919,9 +1099,31 @@ impl Receiver {
         }
     }
 
+    /// The signal continues with another guard interval from the next symbol on:
+    /// keep the lock (frequency, clock, frame timing) and start a chain for it.
+    fn switch_guard(&mut self, mode: Mode) {
+        self.guard_switch = None;
+        let old = self.mode;
+        let bw = self
+            .chain
+            .as_ref()
+            .map_or(Bandwidth::Wide, SymbolChain::bandwidth);
+        self.mode = mode;
+        self.timesync.switch_guard(mode);
+        let mut chain = SymbolChain::new(Layout::new(mode, bw), &self.cfg);
+        chain.set_msc_mapping(self.msc.as_ref().map(|m| m.config().qam.mapping()));
+        chain.start_aligned();
+        self.chain = Some(chain);
+        self.cp = TimingHealth::default();
+        self.msc_gap = true;
+        self.events
+            .push(ReceiverEvent::GuardChanged { old, new: mode });
+    }
+
     /// Re-acquire symbol timing and frame sync after a timing jump, keeping the
     /// frequency, mode, sample-rate correction and MSC configuration.
     fn resync(&mut self) {
+        self.guard_switch = None;
         self.set_sro(self.sro_good);
         self.timesync.configure(self.mode);
         self.chain = None;

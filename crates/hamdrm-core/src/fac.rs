@@ -17,7 +17,7 @@
 //! | 32–39 | DecHAMDRM extension byte (0 for legacy); EasyDRF and QSSTV never write these bits and ignore them (only the CRC covers them) |
 //! | 40–47 | CRC-8 over bits 0–39 |
 
-use crate::params::{Bandwidth, Interleave, Layout, Mode, MscConfig, Qam};
+use crate::params::{Bandwidth, Guard, Interleave, Layout, Mode, MscConfig, Qam};
 use crate::tables::FAC_BITS;
 use decdrm_core::bits::{BitReader, BitWriter};
 use decdrm_core::fec::crc::Crc;
@@ -81,6 +81,16 @@ pub const EXT_QAM4_HALF: u8 = 0xA2;
 /// The extension byte is `0xA0` plus flags, so both extensions can be on (`0xA3`).
 const EXT_MAGIC: u8 = 0xA0;
 
+/// FAC extension byte of a SuperHAMDRM mode: `0xC0` plus the mode number (0 to 31) of
+/// `hamdrm_super::LADDER`. The other FAC fields then say 4-QAM data, which legacy
+/// receivers try and drop (the packet CRCs fail).
+pub const EXT_SUPER: u8 = 0xC0;
+
+/// The SuperHAMDRM mode number in extension byte `ext`, if it names one.
+pub fn super_mode(ext: u8) -> Option<usize> {
+    (ext & 0xE0 == EXT_SUPER).then_some((ext & 0x1F) as usize)
+}
+
 /// Whether extension byte `ext` carries the flag of `which` ([`EXT_NEURAL_VOICE`] or
 /// [`EXT_QAM4_HALF`]).
 pub fn ext_has(ext: u8, which: u8) -> bool {
@@ -103,6 +113,31 @@ impl Fac {
             },
             interleave: self.interleave,
         }
+    }
+
+    /// SuperHAMDRM: this frame says that the guard interval changes. Returns the
+    /// new guard interval and the number of frames that still come with the old
+    /// one after this frame (2, 1, 0).
+    ///
+    /// The three frames before a change have the frame identities 0, 1, 2, and
+    /// the code of the new guard in the protection bit (inverted) and the packet
+    /// id, which a SuperHAMDRM signal does not use: code = 1 + index in
+    /// [`Guard::ALL`]; 0 (protection 1, packet id 0) = no change.
+    pub fn guard_note(&self) -> Option<(Guard, u8)> {
+        super_mode(self.ext)?;
+        let Service::Data { packet_id } = self.service else {
+            return None;
+        };
+        let code = usize::from(self.protection == 0) << 2 | usize::from(packet_id & 3);
+        let guard = *Guard::ALL.get(code.checked_sub(1)?)?;
+        Some((guard, 2 - self.frame.min(2)))
+    }
+
+    /// The protection bit and the packet id that say "the guard changes to
+    /// `guard`" ([`Self::guard_note`]).
+    pub fn guard_code(guard: Guard) -> (u8, u8) {
+        let code = 1 + Guard::ALL.iter().position(|&g| g == guard).unwrap_or(0) as u8;
+        (u8::from(code & 4 == 0), code & 3)
     }
 
     /// Label characters `3·frame .. 3·frame+3` of `label`.
@@ -233,7 +268,7 @@ impl Fac {
 
 /// DRM CRC-8 (x⁸+x⁴+x³+x²+1, preset ones, inverted) over a bit stream whose length is
 /// a multiple of 8 (EasyDRF `CRC.cpp`).
-fn crc8(bits: &[u8]) -> u8 {
+pub(crate) fn crc8(bits: &[u8]) -> u8 {
     let mut c = Crc::crc8();
     for &b in bits {
         c.add_bit(b != 0);

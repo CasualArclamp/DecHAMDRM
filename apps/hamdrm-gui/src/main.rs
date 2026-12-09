@@ -7,6 +7,7 @@
 //! received files and the log.
 //!
 //! `dechamdrm-gui [FILE.wav [--speed X]] [--out-dir DIR] [--screenshot OUT.png --after SECS]`
+//! (`--super MODE` shows the SuperHAMDRM transmit card in such a run).
 
 mod chantab;
 mod plots;
@@ -22,8 +23,9 @@ use eframe::egui::{
 };
 use hamdrm_engine::decdsss_rig::{self, Method, Model};
 use hamdrm_engine::{
-    Bandwidth, Command, Engine, Input, Interleave, Layout, Mode, MscConfig, Options, PttConfig,
-    Qam, ReceiverConfig, RxState, TxSettings, View, VoiceKind,
+    Bandwidth, Command, Engine, Guard, Input, Interleave, LADDER, Layout, Mode, MscConfig, Options,
+    PttConfig, Qam, ReceiverConfig, RxState, SuperSettings, THRESHOLD_DB, TxSettings, View,
+    VoiceKind,
 };
 use prefs::Prefs;
 use std::collections::HashMap;
@@ -82,7 +84,12 @@ struct App {
     /// The picture being received, as far as it can be shown.
     preview: Option<Preview>,
     id_text: String,
+    /// Blocks for "Send more", and the request it was last set from.
+    more_blocks: usize,
+    more_seen: Option<usize>,
     tuning: bool,
+    /// The transmit level that the engine has.
+    tx_db_sent: Option<f64>,
     show_settings: bool,
     jp2: Option<Jp2Window>,
     transcoder: transcode::Transcoder,
@@ -90,6 +97,12 @@ struct App {
     outputs: Vec<String>,
     ports: Vec<String>,
     started: Instant,
+    /// Test: send the queue at this time after the start.
+    send_after: Option<f64>,
+    /// Test: the WAV file for that transmission.
+    send_to: Option<PathBuf>,
+    /// Test: print the frames in each second (start of the second, frames).
+    fps: Option<(Instant, u32)>,
     shot: Option<Shot>,
 }
 
@@ -124,6 +137,31 @@ impl App {
             dc_freq: p.dc_freq,
             rms: p.level,
         }
+    }
+
+    fn super_settings(&self) -> SuperSettings {
+        SuperSettings {
+            mode: self.prefs.super_mode,
+            guard: self.prefs.super_guard,
+            extra_pct: self.prefs.super_extra,
+            clip: self.prefs.super_clip,
+            depth: self.prefs.super_depth,
+            test: self.prefs.super_test,
+        }
+    }
+
+    /// Send the file queue: to the sound output, or into a WAV file.
+    fn send_queue(&mut self, to_file: Option<PathBuf>) {
+        let files = std::mem::take(&mut self.queue);
+        let s = self.settings();
+        if let Some(path) = to_file {
+            self.engine.send(Command::ToFile(path));
+        }
+        self.engine.send(if self.prefs.super_on {
+            Command::SendSuperFiles(files, s, self.super_settings())
+        } else {
+            Command::SendFiles(files, s)
+        });
     }
 
     /// After pressing Talk the engine needs a moment to start the job.
@@ -305,6 +343,11 @@ impl App {
 
     // ---------------------------------------------------------------- receiver
     fn receiver(&mut self, ui: &mut Ui) {
+        let sup = self
+            .view
+            .superrx
+            .as_ref()
+            .filter(|v| v.last.elapsed().as_secs_f64() < 20.0);
         let st = self.view.status.clone();
         rxcard::show(
             ui,
@@ -314,10 +357,18 @@ impl App {
                 crc_errors: self.view.crc_errors,
                 voice: self.view.voice.as_ref().map(|v| (v.good, v.bad)),
                 heard: st.label.as_deref(),
+                sup: sup.map(|v| rxcard::Super {
+                    mode: v.mode,
+                    iterations: &v.iterations,
+                    // The newest 12 blocks: the health now, not the lead-in.
+                    good: v.blocks.iter().rev().take(12).filter(|b| **b).count(),
+                    lost: v.blocks.iter().rev().take(12).filter(|b| !**b).count(),
+                }),
             },
         );
         let wav = || rfd::FileDialog::new().add_filter("WAV recordings", &["wav"]);
         match rxcard::diversity(ui, self.view.diversity.as_ref(), self.iq_real_time) {
+            Some(rxcard::DiversityAction::Reset) => self.engine.send(Command::ResetRx),
             Some(rxcard::DiversityAction::OpenIq) => {
                 if let Some(paths) = wav().pick_files() {
                     self.open_iq(paths);
@@ -376,9 +427,10 @@ impl App {
         }
         ui.add_space(6.0);
         heading(ui, "Receiving");
+        self.super_receiving(ui);
         let mut objs = self.view.objects.clone();
         objs.sort_by_key(|o| std::cmp::Reverse(o.received));
-        if objs.is_empty() {
+        if objs.is_empty() && self.view.superrx.is_none() {
             ui.label(RichText::new("nothing yet").color(FAINT));
         }
         for o in objs.iter().take(3) {
@@ -417,6 +469,48 @@ impl App {
         ui.horizontal(|ui| {
             plots::constellation(ui, "FAC", &self.view.chain.fac, side, 1.2);
             plots::constellation(ui, "MSC", &self.view.chain.msc, side, msc_range);
+        });
+        // SuperTEST: the BPSK part of the two outer pilots. A plain pilot is one
+        // cluster in the centre; the message carrier is two clusters at ±1.
+        ui.horizontal(|ui| {
+            plots::constellation(ui, "TEST", &self.view.chain.test, side, 2.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new("725 + 1850 Hz carriers").color(DIM));
+                match self.view.chain.test_state {
+                    Some(t) => {
+                        let m = usize::from(t.message.mode);
+                        ui.label(RichText::new("SuperTEST found").color(GOOD));
+                        ui.label(
+                            RichText::new(format!(
+                                "mode {m}{}",
+                                LADDER.get(m).map_or(String::new(), |l| format!(" · {l}"))
+                            ))
+                            .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "interleave {} · frame {}",
+                                hamdrm_engine::DEPTHS[usize::from(t.message.depth & 3)],
+                                t.message.offset
+                            ))
+                            .color(TEXT),
+                        );
+                        if let Some(call) = t.call_text() {
+                            ui.label(
+                                RichText::new(format!("callsign {call}"))
+                                    .color(if t.call_complete() { GOOD } else { TEXT }),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!("messages {} of {}", t.good, t.expected))
+                                .color(TEXT),
+                        );
+                    }
+                    None => {
+                        ui.label(RichText::new("no message").color(FAINT));
+                    }
+                }
+            });
         });
     }
 
@@ -593,10 +687,283 @@ impl App {
         }
     }
 
+    /// The SuperHAMDRM rows of the settings grid: guard interval and repair blocks.
+    fn super_rows(&mut self, ui: &mut Ui) {
+        // The guard intervals of this numerology, from the shortest.
+        let mut guards: Vec<Mode> = Guard::ALL
+            .iter()
+            .filter_map(|&g| self.prefs.mode.with_guard(g))
+            .collect();
+        guards.sort_by_key(|m| m.guard_len());
+        guards.dedup();
+        let mut i = guards
+            .iter()
+            .position(|m| m.guard() == self.prefs.super_guard)
+            .or_else(|| guards.iter().position(|m| m.guard() == Guard::Standard))
+            .unwrap_or(0);
+        ui.label("Guard").on_hover_text(
+            "The guard interval as a fraction of the useful symbol, as in DVB-T. A \
+             shorter guard gives more data in a second; the echoes of the path must \
+             be shorter than the guard.",
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 80.0;
+            ui.add(egui::Slider::new(&mut i, 0..=guards.len() - 1).show_value(false));
+            let m = guards[i];
+            let (n, d) = m.guard_ratio();
+            ui.label(RichText::new(format!("{n}/{d}")).strong().color(TEXT));
+            ui.label(
+                RichText::new(format!(
+                    "{:.2} ms{}",
+                    m.guard_len() as f64 / 48.0,
+                    if m.guard() == Guard::Standard {
+                        "  HamDRM"
+                    } else {
+                        ""
+                    }
+                ))
+                .color(DIM),
+            )
+            .on_hover_text(
+                "Only with the HamDRM guard can EasyPal, EasyDRF and QSSTV read the \
+                 callsign. 1/16 needs about 0 dB for the lock, 1/32 about 6 dB.",
+            );
+        });
+        let guard = guards[i].guard();
+        // A transmission in progress changes after its next group.
+        if guard != self.prefs.super_guard && self.view.tx.is_some() {
+            self.engine.send(Command::SuperGuard(guard));
+        }
+        self.prefs.super_guard = guard;
+        ui.end_row();
+        ui.label("Extra").on_hover_text(
+            "Repair blocks sent after the file, in percent of the file. A receiver \
+             needs as many good blocks as the file has, whichever they are.",
+        );
+        ui.add(egui::Slider::new(&mut self.prefs.super_extra, 0..=100).suffix(" %"));
+        ui.end_row();
+        ui.label("Interleave").on_hover_text(
+            "Spreads each code block over this time, so a slow fade does not take a \
+             whole block. On a slow HF path 16 s gives 2 to 4 dB. Each transmission \
+             is longer by this time less one group, and the receiver shows a block \
+             that much later.",
+        );
+        ui.horizontal(|ui| {
+            let group = self
+                .super_settings()
+                .group_seconds(&self.settings())
+                .unwrap_or(4.0);
+            for d in hamdrm_engine::DEPTHS {
+                let text = if d == 1 {
+                    "off".to_string()
+                } else {
+                    format!("{:.0} s", d as f64 * group)
+                };
+                ui.selectable_value(&mut self.prefs.super_depth, d, text);
+            }
+        });
+        ui.end_row();
+        ui.label("Peaks");
+        ui.checkbox(&mut self.prefs.super_clip, "reduce")
+            .on_hover_text(
+                "Clips the peaks of the signal and filters it. For the same mean power \
+                 the peak is 3 dB lower in the BPSK and QPSK modes, 2.5 dB in 16-QAM and \
+                 1 to 2 dB in 64-QAM, so the drive can go up by that much before the \
+                 transmitter limits. The cost at the receiver is 0.5 dB or less. The \
+                 level setting stays the mean level.",
+            );
+        ui.end_row();
+    }
+
+    /// The SuperHAMDRM ladder: all modes with their thresholds, and a line at the
+    /// SNR that the receiver measures now.
+    fn ladder(&mut self, ui: &mut Ui, s: &TxSettings) {
+        let snr = self
+            .view
+            .status
+            .snr_db
+            .filter(|_| self.view.status.state != RxState::Acquisition);
+        ui.label(
+            RichText::new("Mode            works from   speed")
+                .color(DIM)
+                .size(10.5),
+        )
+        .on_hover_text(
+            "The SNR (in 2.5 kHz) from which each mode works in white noise. A \
+                 fading HF channel needs 3 to 5 dB more. The line is the SNR that this \
+                 receiver measures now: the modes above it would work here.",
+        );
+        let mut line_done = false;
+        let snr_line = |ui: &mut Ui, v: f64| {
+            ui.horizontal(|ui| {
+                let w = ui.available_width();
+                let (r, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
+                let p = ui.painter();
+                p.line_segment(
+                    [pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)],
+                    Stroke::new(1.0, VFO),
+                );
+                let text = format!(" SNR now {v:.1} dB ");
+                let g = p.layout_no_wrap(text, FontId::proportional(10.5), VFO);
+                let at = pos2(
+                    r.right() - g.size().x - 8.0,
+                    r.center().y - g.size().y / 2.0,
+                );
+                p.rect_filled(egui::Rect::from_min_size(at, g.size()), 0.0, PANEL);
+                p.galley(at, g, VFO);
+            });
+        };
+        for (i, mc) in LADDER.iter().enumerate() {
+            let thr = THRESHOLD_DB[i];
+            if let Some(v) = snr
+                && !line_done
+                && thr > v
+            {
+                snr_line(ui, v);
+                line_done = true;
+            }
+            let one = SuperSettings {
+                mode: i,
+                ..self.super_settings()
+            };
+            let rate = match (one.block(s), one.group_seconds(s)) {
+                (Some((bytes, blocks)), Some(t)) => (bytes * blocks * 8) as f64 / t,
+                _ => 0.0,
+            };
+            let selected = self.prefs.super_mode == i;
+            let colour = match snr {
+                _ if selected => WHITE,
+                Some(v) if thr <= v => GOOD,
+                Some(_) => FAINT,
+                None => TEXT,
+            };
+            let text = format!(
+                "{i:>2}  {:<11} {thr:>5.1} dB  {rate:>5.0} bit/s",
+                mc.to_string()
+            );
+            if ui
+                .selectable_label(
+                    selected,
+                    RichText::new(text).monospace().size(11.5).color(colour),
+                )
+                .clicked()
+            {
+                self.prefs.super_mode = i;
+                // A transmission in progress changes at the next group limit.
+                if self.view.tx.is_some() {
+                    self.engine.send(Command::SuperMode(i));
+                }
+            }
+        }
+        if let Some(v) = snr
+            && !line_done
+        {
+            snr_line(ui, v);
+        }
+    }
+
+    /// The SuperHAMDRM receiver: mode, blocks, and the file in reception.
+    fn super_receiving(&mut self, ui: &mut Ui) {
+        let Some(v) = self.view.superrx.clone() else {
+            return;
+        };
+        let fresh = v.last.elapsed().as_secs_f64() < 30.0;
+        if !fresh && v.file.is_none() {
+            return;
+        }
+        let (n, d) = v.ofdm.guard_ratio();
+        ui.label(
+            RichText::new(format!(
+                "Super {} · {} · guard {n}/{d}{} · {}",
+                v.mode,
+                LADDER[v.mode],
+                if v.depth > 1 {
+                    format!(" · interleave {}", v.depth)
+                } else {
+                    String::new()
+                },
+                if v.snr_db.is_nan() {
+                    "waiting for the first group".to_string()
+                } else {
+                    format!("{:.1} dB", v.snr_db)
+                }
+            ))
+            .color(if fresh { GOOD } else { DIM }),
+        );
+        // The newest blocks: good or lost.
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(vec2(w, 10.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(r, 2.0, WELL_BAR);
+        let dx = (w / v.blocks.len().max(40) as f32).max(1.0);
+        for (i, &ok) in v.blocks.iter().enumerate() {
+            let x = r.left() + i as f32 * dx;
+            p.rect_filled(
+                egui::Rect::from_min_size(pos2(x, r.top()), vec2((dx - 1.0).max(1.0), r.height())),
+                0.0,
+                if ok { GOOD } else { BAD },
+            );
+        }
+        ui.label(
+            RichText::new(format!("LDPC iterations {:?}", v.iterations))
+                .color(DIM)
+                .size(10.5),
+        );
+        if let Some((have, need)) = v.file {
+            let (good, lost) = v.file_blocks;
+            ui.add(
+                egui::ProgressBar::new(have as f32 / need.max(1) as f32)
+                    .text(format!("{have} of {need} parts  ({lost} blocks lost)")),
+            );
+            // As the engine counts: the missing blocks at the loss so far, plus one.
+            let pass = (good as f64 / (good + lost).max(1) as f64).max(0.25);
+            let ask = ((need - have) as f64 / pass).ceil() as usize + 1;
+            let busy = self.view.tx.is_some();
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(format!("Ask for {ask} more parts")).small(),
+                )
+                .on_hover_text(
+                    "Sends a short request in the mode of the file. The sender then \
+                     sends new blocks; any of them fill the file.",
+                )
+                .clicked()
+            {
+                self.engine.send(Command::SendSuperRequest(self.settings()));
+            }
+        }
+        ui.add_space(4.0);
+    }
+
     // ---------------------------------------------------------------- transmit
     fn transmit(&mut self, ui: &mut Ui) {
         heading(ui, "Transmit");
         let busy = self.view.tx.is_some();
+        ui.horizontal(|ui| {
+            // 0 HamDRM, 1 SuperHAMDRM, 2 SuperTEST.
+            let mut kind = match (self.prefs.super_on, self.prefs.super_test) {
+                (false, _) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+            };
+            ui.selectable_value(&mut kind, 0, "HamDRM")
+                .on_hover_text("The modes of EasyPal, EasyDRF and QSSTV.");
+            ui.selectable_value(&mut kind, 1, "SuperHAMDRM")
+                .on_hover_text(
+                    "DecHAMDRM's own modes: LDPC + BCH codes and a fountain code for the \
+                     file. Only DecHAMDRM receives them.",
+                );
+            ui.selectable_value(&mut kind, 2, "SuperTEST")
+                .on_hover_text(
+                    "A test: SuperHAMDRM with a slow BPSK message (mode, interleaver, ".to_string()
+                        + "group timing; 30 bits each 1.6 s) on the 725 and 1850 Hz pilots, and "
+                        + "a FAC in BPSK. The tones of the pilots stay. See the TEST constellation.",
+                );
+            self.prefs.super_on = kind != 0;
+            self.prefs.super_test = kind == 2;
+        });
+        let sup_on = self.prefs.super_on;
         egui::Grid::new("txset")
             .num_columns(2)
             .spacing([8.0, 4.0])
@@ -621,6 +988,10 @@ impl App {
                     ui.selectable_value(&mut self.prefs.bandwidth, Bandwidth::Wide, "2.5 kHz");
                 });
                 ui.end_row();
+                if sup_on {
+                    self.super_rows(ui);
+                    return;
+                }
                 ui.label("QAM");
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.prefs.qam, Qam::Qam4, "4");
@@ -653,15 +1024,20 @@ impl App {
                 ui.end_row();
             });
         let s = self.settings();
-        let bytes = hamdrm_engine::frame_bytes(&s.msc);
-        ui.label(
-            RichText::new(format!(
-                "{} bytes / 400 ms  ≈ {:.0} bit/s",
-                bytes,
-                (bytes - 14) as f64 * 8.0 / 0.4
-            ))
-            .color(DIM),
-        );
+        let sup = self.super_settings();
+        if sup_on {
+            self.ladder(ui, &s);
+        } else {
+            let bytes = hamdrm_engine::frame_bytes(&s.msc);
+            ui.label(
+                RichText::new(format!(
+                    "{} bytes / 400 ms  ≈ {:.0} bit/s",
+                    bytes,
+                    (bytes - 14) as f64 * 8.0 / 0.4
+                ))
+                .color(DIM),
+            );
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.button("Add files…").clicked()
@@ -685,33 +1061,82 @@ impl App {
         });
         for q in &self.queue {
             let size = std::fs::metadata(q).map(|m| m.len()).unwrap_or(0);
-            let secs = hamdrm_engine::estimate_seconds(&s, size as usize);
-            ui.label(
-                RichText::new(format!("{}  {} B  ~{secs:.0} s", file_label(q), size)).color(TEXT),
-            );
+            let text = if sup_on {
+                let name = file_label(q);
+                match hamdrm_engine::super_estimate(&s, &sup, size as usize, name.len()) {
+                    Some((k, secs)) => format!("{name}  {size} B  {k} parts  ~{secs:.0} s"),
+                    None => format!("{name}  {size} B"),
+                }
+            } else {
+                let secs = hamdrm_engine::estimate_seconds(&s, size as usize);
+                format!("{}  {} B  ~{secs:.0} s", file_label(q), size)
+            };
+            ui.label(RichText::new(text).color(TEXT));
         }
         if self.queue.is_empty() {
             ui.label(RichText::new("drop files here or add them").color(FAINT));
         }
         ui.horizontal(|ui| {
-            let send = ui.add_enabled(
-                !busy && !self.queue.is_empty(),
-                egui::Button::new(RichText::new("Send").strong()),
-            );
-            if send.clicked() {
-                self.engine.send(Command::SendFiles(
-                    std::mem::take(&mut self.queue),
-                    s.clone(),
-                ));
-            }
             if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() {
                 self.engine.send(Command::StopTx);
                 self.tuning = false;
             }
             if ui.toggle_value(&mut self.tuning, "Tune").changed() {
-                self.engine.send(Command::Tune(self.tuning, s.clone()));
+                let sup = self.prefs.super_on.then(|| self.super_settings());
+                self.engine.send(Command::Tune(self.tuning, s.clone(), sup));
+            }
+            let to_file = ui
+                .add_enabled(
+                    !busy && !self.queue.is_empty(),
+                    egui::Button::new("TX to file…"),
+                )
+                .on_hover_text(
+                    "Writes the transmission of the queue into a WAV file (48 kHz, \
+ \
+                     mono). Nothing goes to the sound output and nothing is keyed.",
+                )
+                .on_disabled_hover_text("Add a file first.");
+            if to_file.clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("WAV", &["wav"])
+                    .set_file_name("dechamdrm-tx.wav")
+                    .save_file()
+            {
+                self.send_queue(Some(path));
             }
         });
+        if sup_on && let Some(sent) = self.view.super_sent.clone() {
+            // A repeat: new blocks of the last file. A request sets the number.
+            if let Some(n) = sent.requested
+                && self.more_seen != sent.requested
+            {
+                self.more_blocks = n;
+            }
+            self.more_seen = sent.requested;
+            if self.more_blocks == 0 {
+                self.more_blocks = sent.symbols.div_ceil(4).max(1);
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.more_blocks)
+                        .range(1..=4096)
+                        .suffix(" parts"),
+                );
+                let b = ui
+                    .add_enabled(!busy, egui::Button::new("Send more"))
+                    .on_hover_text(format!(
+                        "New repair parts of {} ({} sent, the file is {}), in the mode that is set now. Any of them helps a receiver that is not complete.",
+                        sent.name, sent.sent, sent.symbols
+                    ));
+                if b.clicked() {
+                    self.engine
+                        .send(Command::SendSuperMore(self.more_blocks, s.clone(), sup));
+                }
+                if let Some(n) = sent.requested {
+                    ui.label(RichText::new(format!("request: {n}")).color(AMBER));
+                }
+            });
+        }
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.id_text)
@@ -751,24 +1176,83 @@ impl App {
         if neural_missing {
             ui.label(RichText::new("neural voice weights not downloaded (Settings)").color(WARN));
         }
-        let voice_busy = busy && !self.voice_on;
-        let talk = ui.add_enabled(
-            !voice_busy && !neural_missing,
-            egui::Button::new(
-                RichText::new(if self.voice_on {
-                    "■ Stop talking"
+        // The large TX button: it sends what the switch selects.
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("TX sends").color(DIM));
+            ui.selectable_value(&mut self.prefs.tx_voice, false, "Files");
+            ui.selectable_value(&mut self.prefs.tx_voice, true, "Voice");
+        });
+        let voice = self.prefs.tx_voice;
+        let ready = if voice {
+            !neural_missing
+        } else {
+            !self.queue.is_empty()
+        };
+        let (text, fill) = if busy {
+            ("■  STOP", Color32::from_rgb(235, 40, 40))
+        } else {
+            (
+                if voice { "TALK" } else { "SEND" },
+                if ready {
+                    Color32::from_rgb(170, 24, 24)
                 } else {
-                    "● Talk"
-                })
-                .strong(),
+                    Color32::from_rgb(70, 30, 30)
+                },
             )
-            .selected(self.voice_on),
-        );
-        if talk.clicked() {
-            self.voice_on = !self.voice_on;
-            self.voice_since = None;
-            self.engine
-                .send(Command::Voice(self.voice_on, s.clone(), self.prefs.voice));
+        };
+        let size = [ui.available_width(), 46.0];
+        let tx = ui
+            .add_enabled_ui(busy || ready, |ui| {
+                // add_sized puts the text in the centre of the button.
+                ui.add_sized(
+                    size,
+                    egui::Button::new(RichText::new(text).size(22.0).strong().color(WHITE))
+                        .fill(fill),
+                )
+            })
+            .inner
+            .on_disabled_hover_text(if voice {
+                "The neural voice weights are not downloaded (Settings)."
+            } else {
+                "Add a file first."
+            });
+        if tx.clicked() {
+            if busy && self.voice_on {
+                self.voice_on = false;
+                self.voice_since = None;
+                self.engine
+                    .send(Command::Voice(false, s.clone(), self.prefs.voice));
+            } else if busy {
+                self.engine.send(Command::StopTx);
+                self.tuning = false;
+            } else if voice {
+                self.voice_on = true;
+                self.voice_since = None;
+                self.engine
+                    .send(Command::Voice(true, s.clone(), self.prefs.voice));
+            } else {
+                self.send_queue(None);
+            }
+        }
+        // The level of the transmit sound: live, also during a transmission.
+        ui.horizontal(|ui| {
+            ui.label("TX level");
+            ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(60.0);
+            ui.add(
+                egui::Slider::new(&mut self.prefs.tx_db, -30.0..=0.0)
+                    .step_by(1.0)
+                    .suffix(" dB"),
+            )
+            .on_hover_text(
+                "The level of the transmit sound, below the RMS level of the settings. "
+                    .to_string()
+                    + "It changes at once, also during a transmission.",
+            );
+        });
+        if self.tx_db_sent != Some(self.prefs.tx_db) {
+            self.tx_db_sent = Some(self.prefs.tx_db);
+            self.engine.send(Command::TxLevel(self.prefs.tx_db));
         }
         // BSR requests
         if !self.view.bsrs.is_empty() {
@@ -1378,6 +1862,22 @@ impl eframe::App for App {
         {
             self.voice_on = false;
         }
+        if self
+            .send_after
+            .is_some_and(|t| self.started.elapsed().as_secs_f64() >= t)
+        {
+            self.send_after = None;
+            let to = self.send_to.take();
+            self.send_queue(to);
+        }
+        if let Some((t, n)) = &mut self.fps {
+            *n += 1;
+            if t.elapsed().as_secs_f64() >= 1.0 {
+                eprintln!("fps {n}{}", if self.view.tx.is_some() { " tx" } else { "" });
+                *t = Instant::now();
+                *n = 0;
+            }
+        }
         self.screenshot(ctx);
         // Every display frame: the constellations follow the signal symbol by symbol.
         ctx.request_repaint();
@@ -1586,6 +2086,14 @@ fn main() -> eframe::Result {
     let mut jp2_arg: Option<PathBuf> = None;
     let mut jp2_quality: Option<u32> = None;
     let (mut tx_qam, mut tx_prot): (Option<String>, Option<u8>) = (None, None);
+    let mut tx_super: Option<usize> = None;
+    let mut tx_voice = false;
+    let mut tx_test = false;
+    let mut send_after: Option<f64> = None;
+    let mut send_to: Option<PathBuf> = None;
+    let mut test_output: Option<String> = None;
+    let mut fps = false;
+    let mut queue: Vec<PathBuf> = Vec::new();
     let mut hybrid_fetch = false;
     let (mut file, mut speed, mut out_dir, mut shot_path, mut after) =
         (None, 1.0, None, None, 10.0);
@@ -1604,6 +2112,21 @@ fn main() -> eframe::Result {
             // Transmit settings for a screenshot (unattended runs use default settings).
             "--qam" => tx_qam = args.next(),
             "--prot" => tx_prot = args.next().and_then(|v| v.parse().ok()),
+            // Show the SuperHAMDRM transmit card with this mode.
+            "--super" => tx_super = args.next().and_then(|v| v.parse().ok()),
+            "--super-test" => tx_test = true,
+            // Put this file into the transmit queue (for a screenshot).
+            "--queue" => queue.extend(args.next().map(PathBuf::from)),
+            // Set the TX switch to Voice, with LPC-10 (for a screenshot).
+            "--tx-voice" => tx_voice = true,
+            // Tests: send the queue after this number of seconds, into this output
+            // device (an unattended run has no output without it), and print the
+            // frames of the window in each second.
+            "--send-after" => send_after = args.next().and_then(|v| v.parse().ok()),
+            // With --send-after: write the transmission into this WAV file.
+            "--send-to" => send_to = args.next().map(PathBuf::from),
+            "--output" => test_output = args.next(),
+            "--fps" => fps = true,
             "--hybrid-fetch" => hybrid_fetch = true,
             "--iq" => iq = true,
             // Live I/Q from this stereo input device (also in unattended runs).
@@ -1630,6 +2153,15 @@ fn main() -> eframe::Result {
         _ => {}
     }
     prefs.hybrid_fetch |= hybrid_fetch;
+    if tx_voice {
+        prefs.tx_voice = true;
+        prefs.voice = VoiceKind::Lpc10;
+    }
+    if let Some(m) = tx_super {
+        prefs.super_on = true;
+        prefs.super_mode = m.min(LADDER.len() - 1);
+        prefs.super_test = tx_test;
+    }
     if let Some(p) = tx_prot {
         prefs.protection = p.min(1);
     }
@@ -1650,7 +2182,9 @@ fn main() -> eframe::Result {
     let opts = Options {
         input,
         // Unattended runs never play anything.
-        output: if unattended {
+        output: if let Some(o) = test_output {
+            Some(o)
+        } else if unattended {
             Some(String::new())
         } else {
             none_if_empty(&prefs.output)
@@ -1691,7 +2225,7 @@ fn main() -> eframe::Result {
                 prefs,
                 save_prefs: !unattended,
                 iq_real_time: iq && speed == 1.0,
-                queue: Vec::new(),
+                queue,
                 wf_tex: None,
                 wf_pixels: Vec::new(),
                 wf_seen: 0,
@@ -1712,7 +2246,10 @@ fn main() -> eframe::Result {
                 previewer: progressive::Previewer::new(),
                 preview: None,
                 id_text: String::new(),
+                more_blocks: 0,
+                more_seen: None,
                 tuning: false,
+                tx_db_sent: None,
                 show_settings: false,
                 jp2: None,
                 transcoder: transcode::Transcoder::new(),
@@ -1720,6 +2257,9 @@ fn main() -> eframe::Result {
                 outputs: Vec::new(),
                 ports: Vec::new(),
                 started: Instant::now(),
+                send_after,
+                send_to,
+                fps: fps.then(|| (Instant::now(), 0)),
                 shot: shot_path.map(|path| Shot {
                     path,
                     after,
