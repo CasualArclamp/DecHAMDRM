@@ -725,7 +725,17 @@ mod tests {
             },
             None => SuperFile {
                 name: "a.bin".into(),
-                data: (0..9000u32).map(|i| (i * 31 % 251) as u8).collect(),
+                // Bytes that do not compress: the file must last for the
+                // changes below.
+                data: {
+                    let mut x = 0x2545_F491u32;
+                    (0..9000)
+                        .map(|_| {
+                            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            (x >> 24) as u8
+                        })
+                        .collect()
+                },
             },
         };
         let mut sender = FileSender::new(&file, 7).unwrap();
