@@ -94,7 +94,8 @@ impl CellMap {
         let boosted = tables::boosted_pilots(mode, layout.bandwidth);
         let fac = tables::fac_positions(mode);
         let time_pilots = tables::time_pilots(mode);
-        let freq_pilots = tables::freq_pilots(mode);
+        let mut freq_pilots = tables::freq_pilots(mode).to_vec();
+        freq_pilots.extend(tables::high_pilot(mode, layout.bandwidth));
 
         let mut cells = vec![CellType::default(); ns * num_carriers];
         let mut pilots = vec![Cplx::new(0.0, 0.0); ns * num_carriers];

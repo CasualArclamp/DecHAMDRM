@@ -1155,6 +1155,35 @@ Other changes of this date:
 - The receiver has no such filter of its own for this purpose; this is a
   transmit change only.
 
+### The 4 kHz layout (2026-12-09)
+
+For paths that pass audio to 4.4 kHz (the audio of an AM or FM transmitter).
+SuperHAMDRM and SuperTEST only: a HamDRM FAC cannot say it.
+
+- `Bandwidth::Four`: the same carrier spacing, DC carrier, pilots and FAC cells.
+  The carriers go on to 94 (mode A), 85 (B) and 53 (E): 3917, 3984 and 3975 Hz
+  above the DC carrier. With the DC carrier at 350 Hz the signal is from 400 Hz
+  to 4.3 kHz.
+- A fourth frequency pilot at 3375 Hz above DC (3725 Hz in the audio; carrier 81,
+  72, 45). It is a plain tone, also in the tune signal. The SuperTEST message
+  stays on the 725 Hz and 1850 Hz carriers.
+- The FAC says the layout with bit `0x10` of the SuperHAMDRM extension byte; its
+  spectrum occupancy bit says 2.5 kHz. The mode numbers are thus 0 to 15. The
+  BPSK FAC of SuperTEST says it with another CRC (`testfac::FOUR_CRC`).
+- The receiver does not wait for the FAC: the frequency search looks at the
+  fourth pilot and starts with the 4 kHz carriers when it is there. The FAC
+  corrects a wrong start. Without this the frames before the first good FAC
+  were lost (the groups are shorter: 9 frames in place of 16 in mode B).
+- A frame has about 1.8 times the MSC cells (mode A: 1202 in place of 704,
+  B: 940 in place of 530, E: 684 in place of 369), so a group has fewer frames. Mode B, guard 1/4: 427 bit/s (mode 0) to 10 960 bit/s
+  (mode 11); mode 6 gives 3907 bit/s.
+- SNR: the reference stays 2.5 kHz. The same level of each carrier gives 2.2 dB
+  more SNR in mode B, so each threshold is 2.2 dB higher (`threshold_db`). Mode 3
+  passed at 5 dB (computed: 4.2 dB). The other thresholds are not measured.
+- The time synchronisation still uses the band to 2.75 kHz only.
+- The transmit band-pass filter follows the layout.
+- Not tested: a real AM path, the diversity receiver, and fading channels.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.

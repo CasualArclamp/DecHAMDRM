@@ -30,6 +30,9 @@ use std::sync::OnceLock;
 /// Frames in a cycle.
 pub const CYCLE: u8 = 10;
 const K: usize = 20;
+/// The CRC of a FAC with the 4 kHz layout is that of 2.5 kHz with these bits
+/// changed.
+const FOUR_CRC: u32 = 0x5A;
 
 /// The content of one BPSK FAC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,14 +83,28 @@ impl TestFac {
     /// The 20 information bits, CRC included.
     fn info(&self) -> u32 {
         let word = u32::from(self.index & 15) << 8
-            | u32::from(self.bandwidth == Bandwidth::Wide) << 7
+            | u32::from(self.bandwidth != Bandwidth::Narrow) << 7
             | u32::from(self.payload & 127);
         let bits: Vec<u8> = (0..16).map(|i| (word >> (15 - i) & 1) as u8).collect();
-        word << 8 | u32::from(crate::fac::crc8(&bits))
+        // The 4 kHz layout has no bit of its own: it has another CRC.
+        let mask = if self.bandwidth == Bandwidth::Four {
+            FOUR_CRC
+        } else {
+            0
+        };
+        word << 8 | u32::from(crate::fac::crc8(&bits)) ^ mask
     }
 
     fn from_info(info: u32) -> Option<Self> {
         let word = info >> 8;
+        let four = TestFac {
+            index: (word >> 8) as u8,
+            bandwidth: Bandwidth::Four,
+            payload: (word & 127) as u8,
+        };
+        if word >> 7 & 1 == 1 && four.info() == info {
+            return (four.index < CYCLE || four.index >= 13).then_some(four);
+        }
         let fac = TestFac {
             index: (word >> 8) as u8,
             bandwidth: if word >> 7 & 1 == 1 {

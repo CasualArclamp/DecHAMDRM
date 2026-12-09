@@ -499,6 +499,8 @@ pub struct TuneSignal {
     sample: usize,
     /// The phases of the tones at sample 0.
     phases: [Real; 3],
+    /// The phase of the fourth tone of the 4 kHz layout (`tables::high_pilot`).
+    high: Option<Real>,
     dc_freq: Real,
     gain: Real,
 }
@@ -538,7 +540,10 @@ impl TuneSignal {
                 part += v * v / (64 * MSG_SYMBOLS) as Real;
             }
         }
-        let power = 3.0 + 2.0 * level() * level() * part;
+        let high = crate::tables::high_pilot(layout.mode, layout.bandwidth)
+            .map(|(_, p)| 2.0 * PI * Real::from(p) / 1024.0);
+        let tones = if high.is_some() { 4.0 } else { 3.0 };
+        let power = tones + 2.0 * level() * level() * part;
         Self {
             message,
             call: (0..TestMessage::call_messages(call))
@@ -549,6 +554,7 @@ impl TuneSignal {
             symbol: 0,
             sample: 0,
             phases: std::array::from_fn(|i| 2.0 * PI * Real::from(pilots[i].1) / 1024.0),
+            high,
             dc_freq,
             gain: rms * (2.0 / power).sqrt(),
         }
@@ -601,6 +607,10 @@ impl TuneSignal {
             for (i, (f, p)) in TUNE_HZ.iter().zip(self.phases).enumerate() {
                 let tone = Cplx::from_polar(1.0, 2.0 * PI * (self.dc_freq + f) * t + p);
                 v += if i == 1 { tone.re } else { (tone * m).re };
+            }
+            if let Some(p) = self.high {
+                let f = self.dc_freq + crate::tables::HIGH_PILOT_HZ;
+                v += (2.0 * PI * f * t + p).cos();
             }
             out.push((self.gain * v) as f32);
         }

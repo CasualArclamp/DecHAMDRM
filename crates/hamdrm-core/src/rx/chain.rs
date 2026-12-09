@@ -444,7 +444,7 @@ impl SymbolChain {
                     protection,
                     service: crate::fac::Service::Data { packet_id },
                     label: [0; 3],
-                    ext: mode.map_or(0, |m| crate::fac::EXT_SUPER | (m & 0x1F)),
+                    ext: mode.map_or(0, |m| crate::fac::EXT_SUPER | (m & 0x0F)),
                 }
             })
         } else {

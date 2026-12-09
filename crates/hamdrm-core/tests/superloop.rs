@@ -339,6 +339,28 @@ fn guard_options_clean_loopback() {
     }
 }
 
+/// The 4 kHz layout: the FAC names it, and the receiver changes its carriers.
+#[test]
+fn four_khz_clean_loopback() {
+    for m in Mode::all_guards() {
+        let layout = Layout::new(m, Bandwidth::Four);
+        let (sent, good, reported) = run_layout(layout, 4, 3, None, 3);
+        assert_eq!(good, sent, "{m}: {reported} groups reported");
+    }
+    for mode in [0, 11] {
+        let (sent, good, _) = run_layout(Layout::new(Mode::B, Bandwidth::Four), mode, 3, None, 5);
+        assert_eq!(good, sent, "mode {mode}");
+    }
+}
+
+#[test]
+fn four_khz_in_noise() {
+    // Mode 3 (QPSK 1/2) works from 2 dB in 2.5 kHz. The 4 kHz signal has 2.2 dB
+    // more power for the same level of each carrier: 4.2 dB. It passed at 5 dB.
+    let (sent, good, _) = run_layout(Layout::new(Mode::B, Bandwidth::Four), 3, 4, Some(6.0), 2);
+    assert_eq!(good, sent);
+}
+
 #[test]
 fn short_guard_in_noise() {
     // Mode 3 (QPSK 1/2) at 8 dB in 2.5 kHz with the guard 1/16.
@@ -588,8 +610,31 @@ fn test_carrier_run(
     usize,
     (usize, usize),
 ) {
-    let mut rng = Rng::new(seed);
     let layout = Layout::new(Mode::B, Bandwidth::Wide);
+    test_carrier_layout(
+        layout, mode, depth, carrier, lock, groups, snr_db, seed, model,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn test_carrier_layout(
+    layout: Layout,
+    mode: usize,
+    depth: usize,
+    carrier: bool,
+    lock: bool,
+    groups: usize,
+    snr_db: Option<f64>,
+    seed: u64,
+    model: Option<&ChannelModel>,
+) -> (
+    usize,
+    usize,
+    Option<hamdrm_core::testcarrier::TestState>,
+    usize,
+    (usize, usize),
+) {
+    let mut rng = Rng::new(seed);
     let mut tx = SuperTransmitter::with_depth(
         layout,
         mode,
@@ -667,6 +712,17 @@ fn test_carrier() {
     }
     let (good, sent, state, locks, _) = test_carrier_run(3, 1, false, true, 3, None, 3, None);
     assert_eq!((good, sent, state, locks), (sent, sent, None, 0));
+    // The 4 kHz layout: the groups have fewer frames; the BPSK FAC names the layout.
+    for m in Mode::ALL {
+        let layout = Layout::new(m, Bandwidth::Four);
+        let (good, sent, state, locks, fac) =
+            test_carrier_layout(layout, 6, 2, true, true, 20, None, 3, None);
+        let state = state.expect("the test carrier");
+        eprintln!("4 kHz {m}: {good}/{sent} blocks, {state:?}, {locks} locks, FAC {fac:?}");
+        assert_eq!(good, sent, "4 kHz {m}");
+        assert_eq!(state.message.mode, 6);
+        assert_eq!(state.call_text().as_deref(), Some("TEST1"), "4 kHz {m}");
+    }
 }
 
 /// The TUNE of SuperTEST: three carriers with the message. The receiver reads
@@ -701,15 +757,17 @@ fn test_tune() {
         )
     };
     let mut rng = Rng::new(11);
-    for (mode, guard, dc, snr) in [
-        (Mode::B, Guard::Standard, 350.0, None),
-        (Mode::B, Guard::Sixteenth, 357.0, Some(6.0)),
-        (Mode::B, Guard::Eighth, 341.0, Some(0.0)),
-        (Mode::A, Guard::Standard, 350.0, Some(0.0)),
-        (Mode::E, Guard::Standard, 350.0, Some(3.0)),
-        (Mode::E, Guard::Quarter, 350.0, None),
+    for (mode, guard, dc, snr, bw) in [
+        (Mode::B, Guard::Standard, 350.0, None, Bandwidth::Wide),
+        (Mode::B, Guard::Standard, 350.0, Some(3.0), Bandwidth::Four),
+        (Mode::E, Guard::Standard, 350.0, Some(3.0), Bandwidth::Four),
+        (Mode::B, Guard::Sixteenth, 357.0, Some(6.0), Bandwidth::Wide),
+        (Mode::B, Guard::Eighth, 341.0, Some(0.0), Bandwidth::Wide),
+        (Mode::A, Guard::Standard, 350.0, Some(0.0), Bandwidth::Wide),
+        (Mode::E, Guard::Standard, 350.0, Some(3.0), Bandwidth::Wide),
+        (Mode::E, Guard::Quarter, 350.0, None, Bandwidth::Wide),
     ] {
-        let layout = Layout::new(mode.with_guard(guard).unwrap(), Bandwidth::Wide);
+        let layout = Layout::new(mode.with_guard(guard).unwrap(), bw);
         let mut tune = TuneSignal::new(layout, 5, 2, "N0CALL/P", dc, 0.1);
         let mut audio: Vec<f32> = vec![0.0; 24_000];
         // The callsign has 8 characters and the end mark: 18 messages.

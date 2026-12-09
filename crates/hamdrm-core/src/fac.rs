@@ -81,14 +81,20 @@ pub const EXT_QAM4_HALF: u8 = 0xA2;
 /// The extension byte is `0xA0` plus flags, so both extensions can be on (`0xA3`).
 const EXT_MAGIC: u8 = 0xA0;
 
-/// FAC extension byte of a SuperHAMDRM mode: `0xC0` plus the mode number (0 to 31) of
+/// FAC extension byte of a SuperHAMDRM mode: `0xC0` plus the mode number (0 to 15) of
 /// `hamdrm_super::LADDER`. The other FAC fields then say 4-QAM data, which legacy
 /// receivers try and drop (the packet CRCs fail).
 pub const EXT_SUPER: u8 = 0xC0;
 
+/// Bit of a SuperHAMDRM extension byte on the air: the 4 kHz layout
+/// (`Bandwidth::Four`). The spectrum occupancy bit then says 2.5 kHz. [`Fac`]
+/// has the layout in `bandwidth` and never this bit in `ext`, so the mode
+/// numbers are 0 to 15.
+pub const EXT_FOUR: u8 = 0x10;
+
 /// The SuperHAMDRM mode number in extension byte `ext`, if it names one.
 pub fn super_mode(ext: u8) -> Option<usize> {
-    (ext & 0xE0 == EXT_SUPER).then_some((ext & 0x1F) as usize)
+    (ext & 0xE0 == EXT_SUPER).then_some((ext & 0x0F) as usize)
 }
 
 /// Whether extension byte `ext` carries the flag of `which` ([`EXT_NEURAL_VOICE`] or
@@ -164,7 +170,7 @@ impl Fac {
             },
             2,
         );
-        w.write(u32::from(self.bandwidth == Bandwidth::Wide), 1);
+        w.write(u32::from(self.bandwidth != Bandwidth::Narrow), 1);
         w.write(u32::from(self.interleave == Interleave::Short), 1);
         w.write(u32::from(self.qam != Qam::Qam64), 1);
         w.write(u32::from(self.protection & 1), 1);
@@ -187,7 +193,8 @@ impl Fac {
             w.write(u32::from(c & 127), 7);
         }
         w.write(u32::from(audio && qam4), 1);
-        w.write(u32::from(self.ext), 8);
+        let four = self.bandwidth == Bandwidth::Four && super_mode(self.ext).is_some();
+        w.write(u32::from(self.ext | if four { EXT_FOUR } else { 0 }), 8);
         let mut bits = w.into_bits();
         debug_assert_eq!(bits.len(), FAC_BITS - 8);
         let crc = crc8(&bits);
@@ -228,7 +235,12 @@ impl Fac {
             *c = r.read(7) as u8;
         }
         let f31 = r.read_bool();
-        let ext = r.read(8) as u8;
+        let mut ext = r.read(8) as u8;
+        let mut bandwidth = bandwidth;
+        if super_mode(ext).is_some() && ext & EXT_FOUR != 0 {
+            ext &= !EXT_FOUR;
+            bandwidth = Bandwidth::Four;
+        }
         // EasyDRF FAC.cpp:756-762: the 4-QAM flag wins over the MSC-mode bit.
         let (service, qam4) = if is_data {
             (

@@ -42,6 +42,8 @@ pub struct Prefs {
     pub tx_db: f64,
     /// SuperTEST: SuperHAMDRM with the message on the middle frequency pilot.
     pub super_test: bool,
+    /// SuperHAMDRM and SuperTEST: the 4 kHz layout.
+    pub super_four: bool,
     /// Interleaver over this number of groups (1, 2, 4 or 8).
     pub super_depth: usize,
     /// The large TX button sends voice (true) or the file queue (false).
@@ -88,6 +90,7 @@ impl Default for Prefs {
             super_extra: 20,
             super_clip: true,
             super_test: false,
+            super_four: false,
             tx_db: 0.0,
             super_depth: 2,
             tx_voice: false,
@@ -173,6 +176,7 @@ impl Prefs {
         p.super_extra = num("super_extra").map_or(20, |v| v as u32).min(200);
         p.super_clip = get("super_clip") != Some("0");
         p.super_test = get("super_test") == Some("1");
+        p.super_four = get("super_four") == Some("1");
         p.tx_db = num("tx_db").unwrap_or(0.0).clamp(-30.0, 0.0);
         p.super_depth = num("super_depth")
             .map(|v| v as usize)
@@ -246,6 +250,7 @@ impl Prefs {
         kv("super_extra", self.super_extra.to_string());
         kv("super_clip", u8::from(self.super_clip).to_string());
         kv("super_test", u8::from(self.super_test).to_string());
+        kv("super_four", u8::from(self.super_four).to_string());
         kv("tx_db", self.tx_db.to_string());
         kv("super_depth", self.super_depth.to_string());
         kv(

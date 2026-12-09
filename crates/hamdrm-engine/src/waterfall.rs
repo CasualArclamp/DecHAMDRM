@@ -1,4 +1,4 @@
-//! Waterfall rows and the averaged spectrum of the audio (0–3.5 kHz) for the UI.
+//! Waterfall rows and the averaged spectrum of the audio (0–5 kHz) for the UI.
 //! 16384-point FFT: 2.9 Hz bins, so single OFDM carriers (37.5–46.9 Hz apart) and
 //! pilots are resolved; rows overlap (a new one every 50 ms).
 
@@ -11,7 +11,7 @@ const HOP: usize = 2400; // 50 ms: 20 rows per second
 /// Bin spacing, Hz.
 pub const BIN_HZ: f64 = 48_000.0 / N as f64;
 /// Highest frequency shown, Hz.
-pub const MAX_HZ: f64 = 3500.0;
+pub const MAX_HZ: f64 = 5000.0;
 
 pub(crate) struct Waterfall {
     fft: Arc<dyn Fft<f32>>,

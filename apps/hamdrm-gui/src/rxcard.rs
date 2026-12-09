@@ -135,6 +135,7 @@ pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
                     let (num, unit) = match bw {
                         Some(hamdrm_core::params::Bandwidth::Narrow) => ("2.3", "kHz wide"),
                         Some(hamdrm_core::params::Bandwidth::Wide) => ("2.5", "kHz wide"),
+                        Some(hamdrm_core::params::Bandwidth::Four) => ("4.0", "kHz wide"),
                         None => ("–", ""),
                     };
                     ui.label(RichText::new(unit).size(11.0).color(DIM));
@@ -154,7 +155,15 @@ pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
     let cfg = st.msc.filter(|_| signal);
     let need = match &x.sup {
         // Mode 5 is the one threshold that was not measured.
-        Some(s) => Some((hamdrm_engine::THRESHOLD_DB[s.mode], s.mode != 5)),
+        Some(s) => Some((
+            match (st.mode, st.bandwidth) {
+                (Some(m), Some(bw)) => {
+                    hamdrm_engine::threshold_db(s.mode, hamdrm_engine::Layout::new(m, bw))
+                }
+                _ => hamdrm_engine::THRESHOLD_DB[s.mode],
+            },
+            s.mode != 5,
+        )),
         None => cfg.as_ref().map(needed_snr),
     };
     let margin = need

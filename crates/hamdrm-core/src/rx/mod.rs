@@ -364,6 +364,8 @@ pub struct Receiver {
     sro_hz: Real,
     res: Vec<Cplx>,
     acq: Option<FreqAcquisition>,
+    /// The frequency search saw the fourth pilot of the 4 kHz layout.
+    high_pilot: bool,
     acq_power: Option<Real>,
     loud_samples: usize,
     pending: Vec<Cplx>,
@@ -422,6 +424,7 @@ impl Receiver {
             sro_hz: 0.0,
             res: Vec::new(),
             acq: Some(FreqAcquisition::new(cfg.dc_search)),
+            high_pilot: false,
             acq_power: None,
             loud_samples: 0,
             pending: Vec::new(),
@@ -644,6 +647,7 @@ impl Receiver {
                 self.events
                     .push(ReceiverEvent::SignalFound { dc_hz: a.dc_hz });
                 self.acq_power = Some(a.power);
+                self.high_pilot = a.high_pilot;
                 self.loud_samples = 0;
                 let pending = std::mem::take(&mut self.pending);
                 self.feed_baseband(&pending);
@@ -739,7 +743,15 @@ impl Receiver {
                 .as_ref()
                 .map(|m| m.config().layout)
                 .filter(|l| l.mode == self.mode)
-                .map_or(Bandwidth::Wide, |l| l.bandwidth);
+                .map_or(
+                    // The fourth pilot says 4 kHz before the first FAC.
+                    if self.high_pilot {
+                        Bandwidth::Four
+                    } else {
+                        Bandwidth::Wide
+                    },
+                    |l| l.bandwidth,
+                );
             let mut chain = SymbolChain::new(Layout::new(self.mode, bw), &self.cfg);
             chain.set_msc_mapping(self.msc.as_ref().map(|m| m.config().qam.mapping()));
             self.chain = Some(chain);
