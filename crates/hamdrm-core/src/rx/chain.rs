@@ -86,6 +86,8 @@ pub(super) struct ChainOutput {
     pub frame_end: Option<FrameEnd>,
     /// A SuperTEST message ended with this symbol.
     pub test: Option<crate::testcarrier::TestMessage>,
+    /// This symbol is the last one of a frame (the frame alignment is known).
+    pub frame_last: bool,
 }
 
 pub(super) struct SymbolChain {
@@ -243,6 +245,7 @@ impl SymbolChain {
             alignment_lost: false,
             frame_end: None,
             test: None,
+            frame_last: false,
         };
         // `mem::take` moves the scratch buffer out of `self` (leaving an empty Vec)
         // so `self` can be borrowed again below; it is put back afterwards.
@@ -264,6 +267,7 @@ impl SymbolChain {
             self.cells = cells;
             return out;
         }
+        out.frame_last = fs.symbol == self.map.symbols_per_frame - 1;
         if fs.id_changed {
             // Frame alignment changed: channel history and demapper are invalid.
             let mapping = self.chanest.msc_mapping;

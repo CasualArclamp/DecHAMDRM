@@ -978,8 +978,33 @@ of those expected.
 - The message does not move the limit of the lock: the receiver reads it only
   when it has the OFDM symbols.
 
-The message is shown only; the receiver does not use it for the groups. Not
-checked: EasyDRF, EasyPal and QSSTV with this signal (the carrier has 3 dB more
+**The message finds the groups** (`GroupDecoder::sync`, `SuperReceiver::test_lock`).
+A message that ends with a frame gives the mode, the interleaver depth and the
+place of that frame in the group. Without a group lock this makes one. It
+replaces a lock at another place only after a bad header.
+
+Measured with the message lock, with the carrier only, and without the carrier
+(white noise, 30 groups):
+
+| Mode | SNR | Message lock | Carrier only | No carrier |
+|---|---|---|---|---|
+| 1 | -2.0 dB | 14/30 | 14/30 | 27/30 |
+| 1 | -1.5 dB | 24/30 | 24/30 | 28/30 |
+| 1 | -1.0 dB | 28/30 | 28/30 | 30/30 |
+| 3 | 1.5 dB | 0/30 | 0/30 | 2/30 |
+| 3 | 2.0 dB | 30/30 | 30/30 | 30/30 |
+
+- The message lock changes no result. In clean signals it makes the lock before
+  the first header (the tests count it). Near the limit the header locks first,
+  because the header works at a lower SNR than the message.
+- The carrier costs about 0.5 dB at the limit of the slowest modes. There the
+  receiver does not find the message in all cases, and then the BPSK part is an
+  error on a pilot. This cost is not present 1 dB above the limit.
+
+The window has a *TX level* slider (0 to -30 dB below the RMS level of the
+settings; it applies from the next start of a transmission).
+
+Not checked: EasyDRF, EasyPal and QSSTV with this signal (the carrier has 3 dB more
 power than the other two pilots, and its cells have an error for a receiver that
 uses them as pilots).
 

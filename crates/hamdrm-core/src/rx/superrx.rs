@@ -32,6 +32,10 @@ pub struct SuperReceiver {
     last_time: Option<Real>,
     /// Frames since the last good FAC or group header.
     quiet_frames: usize,
+    /// The last SuperTEST message and the time of the end of its last frame.
+    test: Option<(crate::testcarrier::TestMessage, Real)>,
+    /// Use the SuperTEST message to find the groups.
+    pub test_lock: bool,
 }
 
 impl SuperReceiver {
@@ -47,12 +51,19 @@ impl SuperReceiver {
             groups: None,
             last_time: None,
             quiet_frames: 0,
+            test: None,
+            test_lock: true,
         }
     }
 
     /// The HamDRM receiver below (status, plots).
     pub fn receiver(&self) -> &Receiver {
         &self.rx
+    }
+
+    /// Group locks that came from the SuperTEST message.
+    pub fn test_locks(&self) -> usize {
+        self.groups.as_ref().map_or(0, GroupDecoder::synced)
     }
 
     /// The mode of the group lock.
@@ -93,6 +104,10 @@ impl SuperReceiver {
                     self.last_time = None;
                     out.push(SuperEvent::Rx(ReceiverEvent::Restarted));
                 }
+                ReceiverEvent::Test { message, time_s } => {
+                    self.test = Some((message, time_s));
+                    out.push(SuperEvent::Rx(ev));
+                }
                 ev => out.push(SuperEvent::Rx(ev)),
             }
         }
@@ -132,6 +147,22 @@ impl SuperReceiver {
         self.last_time = Some(f.time_s);
         if let Some(fac) = &f.fac {
             g.set_hint(super_mode(fac.ext));
+        }
+        // SuperTEST: the message says where its frames are in the group. This
+        // frame is `later` frames after the last frame of the message.
+        if let Some((m, t)) = self.test.take() {
+            let mode = self.rx.mode();
+            let frame_s = mode.frame_seconds();
+            let later = ((f.time_s - t) / frame_s).floor();
+            let ns = mode.symbols_per_frame();
+            let frames = crate::testcarrier::MSG_SYMBOLS / ns.max(1);
+            if self.test_lock && (0.0..4.0).contains(&later) {
+                g.sync(
+                    usize::from(m.mode),
+                    hamdrm_super::DEPTHS[usize::from(m.depth & 3)],
+                    usize::from(m.offset) + frames - 1 + later as usize,
+                );
+            }
         }
         let cells: Vec<Cell> = msc
             .iter()

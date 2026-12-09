@@ -492,15 +492,22 @@ fn papr_sweep() {
 /// SuperTEST: a transmission with the message on the middle frequency pilot (or
 /// without it). Returns the good blocks, the blocks sent, and what the receiver
 /// knows about the carrier at the end.
+#[allow(clippy::too_many_arguments)]
 fn test_carrier_run(
     mode: usize,
     depth: usize,
     carrier: bool,
+    lock: bool,
     groups: usize,
     snr_db: Option<f64>,
     seed: u64,
     model: Option<&ChannelModel>,
-) -> (usize, usize, Option<hamdrm_core::testcarrier::TestState>) {
+) -> (
+    usize,
+    usize,
+    Option<hamdrm_core::testcarrier::TestState>,
+    usize,
+) {
     let mut rng = Rng::new(seed);
     let layout = Layout::new(Mode::B, Bandwidth::Wide);
     let mut tx = SuperTransmitter::with_depth(
@@ -528,6 +535,7 @@ fn test_carrier_run(
     let end = audio.len() - 2 * SAMPLE_RATE as usize;
     let audio = impair(audio, snr_db, seed, model, &mut rng);
     let mut rx = SuperReceiver::new(&ReceiverConfig::default());
+    rx.test_lock = lock;
     let mut good = 0;
     let mut state = None;
     for (i, chunk) in audio.chunks(4800).enumerate() {
@@ -542,7 +550,7 @@ fn test_carrier_run(
             state = rx.receiver().visuals().chain.test_state.or(state);
         }
     }
-    (good, sent.len(), state)
+    (good, sent.len(), state, rx.test_locks())
 }
 
 /// SuperTEST: the receiver finds the message carrier, reads mode and depth, and
@@ -550,10 +558,13 @@ fn test_carrier_run(
 #[test]
 fn test_carrier() {
     for (mode, depth) in [(3, 2), (10, 1)] {
-        let (good, sent, state) = test_carrier_run(mode, depth, true, 4, None, 3, None);
+        let (good, sent, state, locks) =
+            test_carrier_run(mode, depth, true, true, 4, None, 3, None);
         let state = state.expect("the test carrier");
-        eprintln!("mode {mode}: {good}/{sent} blocks, {state:?}");
+        eprintln!("mode {mode}: {good}/{sent} blocks, {state:?}, {locks} locks");
         assert_eq!(good, sent, "mode {mode}");
+        // The message comes before the end of the first group: it makes the lock.
+        assert_eq!(locks, 1, "mode {mode}");
         assert_eq!(usize::from(state.message.mode), mode);
         assert_eq!(
             hamdrm_super::DEPTHS[usize::from(state.message.depth)],
@@ -564,8 +575,8 @@ fn test_carrier() {
             "{state:?}"
         );
     }
-    let (good, sent, state) = test_carrier_run(3, 1, false, 3, None, 3, None);
-    assert_eq!((good, sent, state), (sent, sent, None));
+    let (good, sent, state, locks) = test_carrier_run(3, 1, false, true, 3, None, 3, None);
+    assert_eq!((good, sent, state, locks), (sent, sent, None, 0));
 }
 
 /// SuperTEST against the SNR: `TEST_MODES`, `TEST_SNR`, `TEST_CHANNELS` (awgn, good,
@@ -588,12 +599,14 @@ fn test_carrier_sweep() {
             let mode: usize = mode.parse().unwrap();
             for snr in list("TEST_SNR", "-6,-4,-2,0,2,4") {
                 let snr: f64 = snr.parse().unwrap();
-                let (g1, n, state) =
-                    test_carrier_run(mode, 1, true, groups, Some(snr), 5, model.as_ref());
-                let (g0, _, _) =
-                    test_carrier_run(mode, 1, false, groups, Some(snr), 5, model.as_ref());
+                let run = |carrier, lock| {
+                    test_carrier_run(mode, 1, carrier, lock, groups, Some(snr), 5, model.as_ref())
+                };
+                let (g2, n, state, locks) = run(true, true);
+                let (g1, ..) = run(true, false);
+                let (g0, ..) = run(false, false);
                 println!(
-                    "TESTC {ch} mode {mode:2} {snr:5.1} dB: blocks {g1}/{n} with, {g0}/{n} without; messages {}",
+                    "TESTC {ch} mode {mode:2} {snr:5.1} dB: blocks {g2}/{n} with the message lock ({locks} locks), {g1}/{n} with the carrier only, {g0}/{n} without; messages {}",
                     state.map_or("carrier not found".to_string(), |s| format!(
                         "{}/{} mode {}",
                         s.good, s.expected, s.message.mode

@@ -133,7 +133,7 @@ impl App {
             rs: p.rs,
             lead_in: p.lead_in,
             dc_freq: p.dc_freq,
-            rms: p.level,
+            rms: p.level * 10f64.powf(p.tx_db / 20.0),
         }
     }
 
@@ -1055,6 +1055,20 @@ impl App {
             ui.label(RichText::new("drop files here or add them").color(FAINT));
         }
         ui.horizontal(|ui| {
+            ui.label("TX level");
+            ui.add_enabled(
+                !busy,
+                egui::Slider::new(&mut self.prefs.tx_db, -30.0..=0.0)
+                    .step_by(1.0)
+                    .suffix(" dB"),
+            )
+            .on_hover_text(
+                "The level of the transmit sound, below the RMS level of the settings. "
+                    .to_string()
+                    + "It applies to files, voice, Tune and TX to file, from the next start.",
+            );
+        });
+        ui.horizontal(|ui| {
             if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() {
                 self.engine.send(Command::StopTx);
                 self.tuning = false;
@@ -1459,7 +1473,7 @@ impl App {
                 rs: p.rs,
                 lead_in: p.lead_in,
                 dc_freq: p.dc_freq,
-                rms: p.level,
+                rms: p.level * 10f64.powf(p.tx_db / 20.0),
             }
         };
         let mut open = true;

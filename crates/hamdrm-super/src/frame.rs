@@ -331,6 +331,8 @@ pub struct GroupDecoder {
     pub max_iterations: usize,
     /// The mode that the FAC named, when it decoded.
     hint: Option<usize>,
+    /// Locks made by [`Self::sync`].
+    synced: usize,
 }
 
 impl GroupDecoder {
@@ -351,6 +353,7 @@ impl GroupDecoder {
             decoder: None,
             max_iterations: 100,
             hint: None,
+            synced: 0,
         }
     }
 
@@ -368,6 +371,43 @@ impl GroupDecoder {
     /// is not clear.
     pub fn set_hint(&mut self, mode: Option<usize>) {
         self.hint = mode.filter(|&m| m < LADDER.len());
+    }
+
+    /// Group timing from another source (the SuperTEST message): the frame that
+    /// comes with the next [`Self::push`] is frame `frame` of a group (counted from
+    /// 0; a number past the end of the group is in a later group) of this mode and
+    /// interleaver depth.
+    ///
+    /// Without a lock this makes one. With a lock at another place it replaces
+    /// the lock only if the last header was bad; a lock that agrees is kept
+    /// through bad headers.
+    pub fn sync(&mut self, mode: usize, depth: usize, frame: usize) {
+        let Some(layout) = GroupLayout::new(mode, self.n_mux) else {
+            return;
+        };
+        if !DEPTHS.contains(&depth) {
+            return;
+        }
+        // Pushes up to and with the last frame of the group.
+        let left = layout.frames - frame % layout.frames;
+        match &self.lock {
+            Some((l, have)) if l.mode == mode && *have == left && self.depth == depth => {
+                self.misses = 0;
+            }
+            Some(_) if self.misses == 0 => {}
+            _ => {
+                self.lock = Some((layout, left));
+                self.depth = depth;
+                self.history.clear();
+                self.misses = 0;
+                self.synced += 1;
+            }
+        }
+    }
+
+    /// Locks that [`Self::sync`] made.
+    pub fn synced(&self) -> usize {
+        self.synced
     }
 
     /// Forget the lock and the stored frames (the signal was lost).

@@ -255,6 +255,13 @@ pub enum ReceiverEvent {
     Msc(MscFrame),
     /// A frame's equalised cells (only with [`ReceiverConfig::frame_cells`]).
     Cells(FrameCells),
+    /// A SuperTEST message (`crate::testcarrier`) that ended with a frame: the
+    /// time stamp is that of the last symbol of the frame (a [`FrameCells`] of the
+    /// same frame comes later, with a time stamp less than one frame after this).
+    Test {
+        message: crate::testcarrier::TestMessage,
+        time_s: Real,
+    },
     /// Synchronisation was lost; acquisition restarted.
     Restarted,
     /// The symbol timing jumped; timing and frame sync are re-acquired, keeping the
@@ -723,6 +730,10 @@ impl Receiver {
         self.status.state = self.state;
         if sro_delta != 0.0 {
             self.set_sro(self.sro_hz + sro_delta);
+        }
+        if let Some(message) = out.test.filter(|_| out.frame_last) {
+            let time_s = (win.start + self.bb_to_input) as Real / Real::from(SAMPLE_RATE);
+            self.events.push(ReceiverEvent::Test { message, time_s });
         }
         if let Some(fe) = out.frame_end {
             let time_s = (win.start + self.bb_to_input) as Real / Real::from(SAMPLE_RATE);
