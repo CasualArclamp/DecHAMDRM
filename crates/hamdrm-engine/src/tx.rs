@@ -136,6 +136,8 @@ enum Kind {
         freqs: [f64; 3],
         rms: f64,
     },
+    /// The TUNE of SuperTEST: the three pilots with the message.
+    TestTune(Box<hamdrm_core::testcarrier::TuneSignal>),
     /// Live voice: 400 ms of microphone audio per MSC frame.
     Voice {
         tx: Box<Transmitter>,
@@ -334,6 +336,23 @@ impl TxJob {
         )
     }
 
+    /// The TUNE of SuperTEST: the three frequency pilots, with the SuperTEST
+    /// message on the first and the last one.
+    pub fn test_tune(s: &TxSettings, sup: &SuperSettings) -> Self {
+        let depth = hamdrm_super::DEPTHS
+            .iter()
+            .position(|&d| d == sup.depth)
+            .unwrap_or(0) as u8;
+        let signal = hamdrm_core::testcarrier::TuneSignal::new(
+            sup.layout(s),
+            sup.mode as u8,
+            depth,
+            s.dc_freq,
+            s.rms,
+        );
+        Self::new(Kind::TestTune(Box::new(signal)), usize::MAX / 4)
+    }
+
     /// Live voice from `mic`, coded with `codec`; FAC service and extension byte as
     /// the codec needs.
     pub fn voice(
@@ -373,7 +392,7 @@ impl TxJob {
     }
 
     pub fn is_tune(&self) -> bool {
-        matches!(self.kind, Kind::Tune { .. })
+        matches!(self.kind, Kind::Tune { .. } | Kind::TestTune(_))
     }
 
     pub fn total_s(&self) -> f64 {
@@ -404,7 +423,7 @@ impl TxJob {
             Kind::Super {
                 queue, tail_sent, ..
             } => queue.is_empty() && *tail_sent,
-            Kind::Tune { .. } => false,
+            Kind::Tune { .. } | Kind::TestTune(_) => false,
             Kind::Voice { stopping, .. } => *stopping == Some(0),
         }
     }
@@ -514,6 +533,11 @@ impl TxJob {
                         .map(|c| c.iter().fold(0u8, |a, &v| (a << 1) | (v & 1)))
                         .collect();
                     tx.push_frame(&bytes[..bits / 8], &mut self.buf);
+                }
+            }
+            Kind::TestTune(signal) => {
+                for _ in 0..4 {
+                    signal.push_symbol(&mut self.buf);
                 }
             }
             Kind::Tune { phase, freqs, rms } => {

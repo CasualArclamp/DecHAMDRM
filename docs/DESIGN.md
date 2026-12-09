@@ -1064,6 +1064,18 @@ Other changes of this date:
   row name it, and not at the end of the group.
 - The bandwidth and the OFDM mode (A, B, E) still cannot change without a break.
 
+### TUNE in SuperTEST (2026-12-09)
+
+- With SuperTEST selected, *Tune* sends the three frequency pilots as OFDM
+  symbols of the selected guard interval, with the SuperTEST message (mode,
+  depth, frame offset 0) on the first and the last one
+  (`testcarrier::TuneSignal`). With HamDRM or SuperHAMDRM it sends the three
+  plain tones of EasyDRF.
+- Test `test_tune`: the message reader gets 11 of 12 messages from 20 s with
+  the symbol timing known.
+- The receiver does not show this message: it finds no symbol timing on three
+  carriers. A reader that takes the timing from the Barker code is open.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.

@@ -370,6 +370,82 @@ pub fn test_carriers(mode: crate::params::Mode) -> [i32; 2] {
     [i32::from(p[0].0), i32::from(p[2].0)]
 }
 
+/// The TUNE signal of SuperTEST: the three frequency pilots of the OFDM signal
+/// and nothing else, with the message on the first and the last one, as in a
+/// SuperTEST transmission.
+pub struct TuneSignal {
+    map: crate::cellmap::CellMap,
+    message: [i8; MSG_SYMBOLS],
+    /// Number of the next OFDM symbol.
+    symbol: usize,
+    dc_freq: Real,
+    phase: Real,
+    gain: Real,
+}
+
+impl TuneSignal {
+    /// `mode` and `depth` (the code, 0 to 3) go into the message; the frame
+    /// offset is 0.
+    pub fn new(
+        layout: crate::params::Layout,
+        mode: u8,
+        depth: u8,
+        dc_freq: Real,
+        rms: Real,
+    ) -> Self {
+        let message = TestMessage {
+            mode,
+            depth,
+            offset: 0,
+        }
+        .symbols();
+        // The power of the three cells: 1 + 1 + 2·level² ... of a real signal.
+        let power = 3.0 + 2.0 * level() * level();
+        Self {
+            map: crate::cellmap::CellMap::new(layout),
+            message,
+            symbol: 0,
+            dc_freq,
+            phase: 0.0,
+            gain: rms * (2.0 / power).sqrt(),
+        }
+    }
+
+    /// Add one OFDM symbol (guard interval and useful part) to `out`.
+    pub fn push_symbol(&mut self, out: &mut Vec<f32>) {
+        use std::f64::consts::PI;
+        let mode = self.map.mode();
+        let (n, g) = (mode.fft_size() as i64, mode.guard_len() as i64);
+        let s = self.symbol % self.map.symbols_per_frame;
+        let a = Real::from(self.message[self.symbol % MSG_SYMBOLS]);
+        self.symbol += 1;
+        let outer = test_carriers(mode);
+        let cells: Vec<(i32, Cplx)> = crate::tables::freq_pilots(mode)
+            .iter()
+            .map(|&(k, _)| {
+                let k = i32::from(k);
+                let p = self.map.pilot(s, (k - self.map.kmin) as usize);
+                let p = p / p.norm().max(1e-9);
+                let m = if outer.contains(&k) {
+                    Cplx::new(1.0, a * level())
+                } else {
+                    Cplx::new(1.0, 0.0)
+                };
+                (k, p * m)
+            })
+            .collect();
+        let w = 2.0 * PI * self.dc_freq / Real::from(crate::params::SAMPLE_RATE);
+        for i in -g..n {
+            let mut v = Cplx::new(0.0, 0.0);
+            for &(k, c) in &cells {
+                v += c * Cplx::from_polar(1.0, 2.0 * PI * Real::from(k) * i as Real / n as Real);
+            }
+            out.push((v * Cplx::from_polar(self.gain, self.phase)).re as f32);
+            self.phase = (self.phase + w) % (2.0 * PI);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

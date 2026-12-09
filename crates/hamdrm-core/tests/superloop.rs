@@ -666,6 +666,60 @@ fn test_carrier() {
     assert_eq!((good, sent, state, locks), (sent, sent, None, 0));
 }
 
+/// The TUNE of SuperTEST: three carriers with the message. Prints what a
+/// receiver makes of it.
+#[test]
+fn test_tune() {
+    use hamdrm_core::testcarrier::TuneSignal;
+    let layout = Layout::new(Mode::B, Bandwidth::Wide);
+    let mut tune = TuneSignal::new(layout, 5, 2, 350.0, 0.1);
+    let mut audio: Vec<f32> = vec![0.0; 24_000];
+    while audio.len() < 20 * SAMPLE_RATE as usize {
+        tune.push_symbol(&mut audio);
+    }
+    // The level is as asked for.
+    let rms = (audio[24_000..]
+        .iter()
+        .map(|&v| f64::from(v).powi(2))
+        .sum::<f64>()
+        / (audio.len() - 24_000) as f64)
+        .sqrt();
+    assert!((rms - 0.1).abs() < 0.002, "rms {rms}");
+    // The OFDM receiver finds no symbol timing on three carriers, so read the
+    // message with the timing known: the cells of each symbol into the message
+    // reader of the receiver.
+    let map = hamdrm_core::cellmap::CellMap::new(layout);
+    let (n, g) = (Mode::B.fft_size(), Mode::B.guard_len());
+    let mut reader = hamdrm_core::testcarrier::TestCarrier::new(&map);
+    let mut messages = Vec::new();
+    let w = 2.0 * std::f64::consts::PI / f64::from(SAMPLE_RATE);
+    for (i, sym) in audio[24_000..].chunks_exact(n + g).enumerate() {
+        let t0 = 24_000 + i * (n + g) + g;
+        let mut cells: Vec<Cplx> = (0..map.num_carriers)
+            .map(|c| {
+                let f = 350.0 + f64::from(map.kmin + c as i32) * f64::from(SAMPLE_RATE) / n as f64;
+                sym[g..]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| {
+                        Cplx::from_polar(2.0 * f64::from(v), -w * f * (t0 - 24_000 + j) as f64)
+                    })
+                    .sum::<Cplx>()
+                    / n as f64
+            })
+            .collect();
+        messages.extend(reader.process(&mut cells, 0));
+    }
+    eprintln!("{} messages: {:?}", messages.len(), messages.first());
+    // 20 s = 12 messages of 1.6 s; the reader needs the first ones for its lock.
+    assert!(messages.len() >= 9, "{}", messages.len());
+    assert!(
+        messages
+            .iter()
+            .all(|m| (m.mode, m.depth, m.offset) == (5, 2, 0))
+    );
+}
+
 /// SuperTEST against the SNR: `TEST_MODES`, `TEST_SNR`, `TEST_CHANNELS` (awgn, good,
 /// poor ...), `TEST_GROUPS`. Prints the blocks with and without the carrier, and
 /// the messages.

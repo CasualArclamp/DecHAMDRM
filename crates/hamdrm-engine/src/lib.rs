@@ -125,7 +125,9 @@ pub enum Command {
     SendRepair(BsrRequest, TxSettings),
     /// Waterfall text (callsign or a short message).
     SendWaterfall(String, TxSettings),
-    Tune(bool, TxSettings),
+    /// With `SuperSettings` that have `test` set: the SuperTEST message is on
+    /// the first and the last carrier.
+    Tune(bool, TxSettings, Option<SuperSettings>),
     /// The next transmission that a command starts goes into this WAV file (48 kHz,
     /// mono, 16 bit) and not to the sound output. Nothing is keyed.
     ToFile(PathBuf),
@@ -812,9 +814,15 @@ impl Worker {
                 let what = format!("waterfall text \"{text}\"");
                 self.start_job(TxJob::waterfall(&text, &s), what);
             }
-            Command::Tune(on, s) => {
+            Command::Tune(on, s, sup) => {
                 if on {
-                    self.start_job(TxJob::tune(&s), "tune".into());
+                    match sup.filter(|sup| sup.test) {
+                        Some(sup) => self.start_job(
+                            TxJob::test_tune(&s, &sup),
+                            "tune with the SuperTEST message".into(),
+                        ),
+                        None => self.start_job(TxJob::tune(&s), "tune".into()),
+                    }
                 } else if self.job.as_ref().is_some_and(|j| j.is_tune()) {
                     self.stop_tx();
                 }

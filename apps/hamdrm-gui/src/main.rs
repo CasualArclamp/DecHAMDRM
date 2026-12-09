@@ -1076,7 +1076,8 @@ impl App {
                 self.tuning = false;
             }
             if ui.toggle_value(&mut self.tuning, "Tune").changed() {
-                self.engine.send(Command::Tune(self.tuning, s.clone()));
+                let sup = self.prefs.super_on.then(|| self.super_settings());
+                self.engine.send(Command::Tune(self.tuning, s.clone(), sup));
             }
             let to_file = ui
                 .add_enabled(
