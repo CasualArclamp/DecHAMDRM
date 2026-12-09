@@ -82,6 +82,11 @@ pub struct Transmitter {
     phase: Real,
     gain: Real,
     work: Vec<Cplx>,
+    /// SuperTEST: the BPSK symbols (±1) for the middle frequency pilot of the next
+    /// OFDM symbols; empty: a plain pilot.
+    test_symbols: std::collections::VecDeque<i8>,
+    /// The carrier number of that pilot.
+    test_k: i32,
     /// The cells of the symbol in work, before the clip.
     cells: Vec<Cplx>,
     /// For each FFT bin of the symbol in work: 0 = no carrier, 1 = MSC cell (takes
@@ -109,9 +114,22 @@ impl Transmitter {
             work: vec![Cplx::new(0.0, 0.0); n],
             cells: vec![Cplx::new(0.0, 0.0); n],
             bin_kind: vec![0; n],
+            test_symbols: std::collections::VecDeque::new(),
+            test_k: i32::from(crate::tables::freq_pilots(map.mode())[1].0),
             map,
             cfg,
         }
+    }
+
+    /// SuperTEST: BPSK symbols (±1) for the middle frequency pilot, one for each of
+    /// the next OFDM symbols (`crate::testcarrier`).
+    pub fn push_test_symbols(&mut self, symbols: &[i8]) {
+        self.test_symbols.extend(symbols);
+    }
+
+    /// OFDM symbols in a frame.
+    pub fn symbols_per_frame(&self) -> usize {
+        self.map.symbols_per_frame
     }
 
     /// Set or remove the peak reduction, from the next frame on.
@@ -247,6 +265,7 @@ impl Transmitter {
         for s in 0..self.map.symbols_per_frame {
             self.work.iter_mut().for_each(|v| *v = Cplx::new(0.0, 0.0));
             self.bin_kind.iter_mut().for_each(|k| *k = 0);
+            let test = self.test_symbols.pop_front();
             for (c, (&ty, &pilot)) in self
                 .map
                 .symbol_cells(s)
@@ -264,6 +283,11 @@ impl Transmitter {
                     pilot
                 };
                 let k = self.map.carrier_index(c);
+                // SuperTEST: the tone stays, the BPSK symbol is at 90° to it.
+                let v = match test {
+                    Some(a) if k == self.test_k => v * Cplx::new(1.0, Real::from(a)),
+                    _ => v,
+                };
                 let bin = k.rem_euclid(n as i32) as usize;
                 self.work[bin] = v;
                 self.bin_kind[bin] = if ty.is_msc() { 1 } else { 2 };
@@ -312,6 +336,10 @@ pub fn super_clip(mode: usize) -> Option<Clip> {
 pub struct SuperTransmitter {
     tx: Transmitter,
     enc: hamdrm_super::GroupEncoder,
+    /// SuperTEST: the message carrier is on.
+    test: bool,
+    /// Symbols of the present test message that are not sent yet.
+    test_left: usize,
 }
 
 impl SuperTransmitter {
@@ -356,7 +384,12 @@ impl SuperTransmitter {
         cfg.clip = super_clip(mode);
         let tx = Transmitter::new(cfg);
         let enc = hamdrm_super::GroupEncoder::with_depth(mode, tx.msc_cells(), depth)?;
-        Some(Self { tx, enc })
+        Some(Self {
+            tx,
+            enc,
+            test: false,
+            test_left: 0,
+        })
     }
 
     pub fn layout(&self) -> &hamdrm_super::GroupLayout {
@@ -387,7 +420,8 @@ impl SuperTransmitter {
         data[..n].copy_from_slice(&payload[..n]);
         let cells = self.enc.encode(&data);
         let ext = crate::fac::EXT_SUPER | self.enc.layout().mode as u8;
-        for frame in cells.chunks(self.tx.msc_cells()) {
+        for (i, frame) in cells.chunks(self.tx.msc_cells()).enumerate() {
+            self.test_frame(i);
             self.tx.push_cells(frame, ext, out);
         }
     }
@@ -420,6 +454,34 @@ impl SuperTransmitter {
             })
             .collect();
         let ext = crate::fac::EXT_SUPER | self.enc.layout().mode as u8;
+        self.test_frame(0);
         self.tx.push_cells(&cells, ext, out);
+    }
+
+    /// SuperTEST (`crate::testcarrier`): put the message of mode, interleaver depth
+    /// and group timing on the middle frequency pilot.
+    pub fn set_test(&mut self, on: bool) {
+        self.test = on;
+    }
+
+    /// Before frame `frame` of a group: start a test message if the last one is
+    /// complete.
+    fn test_frame(&mut self, frame: usize) {
+        if !self.test {
+            return;
+        }
+        if self.test_left == 0 {
+            let message = crate::testcarrier::TestMessage {
+                mode: self.enc.layout().mode as u8,
+                depth: hamdrm_super::DEPTHS
+                    .iter()
+                    .position(|&d| d == self.enc.depth())
+                    .unwrap_or(0) as u8,
+                offset: (frame & 63) as u8,
+            };
+            self.tx.push_test_symbols(&message.symbols());
+            self.test_left = crate::testcarrier::MSG_SYMBOLS;
+        }
+        self.test_left = self.test_left.saturating_sub(self.tx.symbols_per_frame());
     }
 }

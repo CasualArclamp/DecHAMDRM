@@ -144,6 +144,7 @@ impl App {
             extra_pct: self.prefs.super_extra,
             clip: self.prefs.super_clip,
             depth: self.prefs.super_depth,
+            test: self.prefs.super_test,
         }
     }
 
@@ -465,6 +466,42 @@ impl App {
         ui.horizontal(|ui| {
             plots::constellation(ui, "FAC", &self.view.chain.fac, side, 1.2);
             plots::constellation(ui, "MSC", &self.view.chain.msc, side, msc_range);
+        });
+        // SuperTEST: the BPSK part of the 1475 Hz pilot. A plain pilot is one
+        // cluster in the centre; the message carrier is two clusters at ±1.
+        ui.horizontal(|ui| {
+            plots::constellation(ui, "TEST", &self.view.chain.test, side, 2.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new("1475 Hz carrier").color(DIM));
+                match self.view.chain.test_state {
+                    Some(t) => {
+                        let m = usize::from(t.message.mode);
+                        ui.label(RichText::new("SuperTEST found").color(GOOD));
+                        ui.label(
+                            RichText::new(format!(
+                                "mode {m}{}",
+                                LADDER.get(m).map_or(String::new(), |l| format!(" · {l}"))
+                            ))
+                            .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "interleave {} · frame {}",
+                                hamdrm_engine::DEPTHS[usize::from(t.message.depth & 3)],
+                                t.message.offset
+                            ))
+                            .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new(format!("messages {} of {}", t.good, t.expected))
+                                .color(TEXT),
+                        );
+                    }
+                    None => {
+                        ui.label(RichText::new("no message").color(FAINT));
+                    }
+                }
+            });
         });
     }
 
@@ -882,13 +919,27 @@ impl App {
         heading(ui, "Transmit");
         let busy = self.view.tx.is_some();
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.prefs.super_on, false, "HamDRM")
+            // 0 HamDRM, 1 SuperHAMDRM, 2 SuperTEST.
+            let mut kind = match (self.prefs.super_on, self.prefs.super_test) {
+                (false, _) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+            };
+            ui.selectable_value(&mut kind, 0, "HamDRM")
                 .on_hover_text("The modes of EasyPal, EasyDRF and QSSTV.");
-            ui.selectable_value(&mut self.prefs.super_on, true, "SuperHAMDRM")
+            ui.selectable_value(&mut kind, 1, "SuperHAMDRM")
                 .on_hover_text(
                     "DecHAMDRM's own modes: LDPC + BCH codes and a fountain code for the \
                      file. Only DecHAMDRM receives them.",
                 );
+            ui.selectable_value(&mut kind, 2, "SuperTEST")
+                .on_hover_text(
+                    "A test: SuperHAMDRM with a slow BPSK message (mode, interleaver, ".to_string()
+                        + "group timing; 30 bits each 1.6 s) on the 1475 Hz pilot. The tone "
+                        + "of the pilot stays. See the TEST constellation.",
+                );
+            self.prefs.super_on = kind != 0;
+            self.prefs.super_test = kind == 2;
         });
         let sup_on = self.prefs.super_on;
         egui::Grid::new("txset")
@@ -2000,6 +2051,7 @@ fn main() -> eframe::Result {
     let (mut tx_qam, mut tx_prot): (Option<String>, Option<u8>) = (None, None);
     let mut tx_super: Option<usize> = None;
     let mut tx_voice = false;
+    let mut tx_test = false;
     let mut send_after: Option<f64> = None;
     let mut send_to: Option<PathBuf> = None;
     let mut test_output: Option<String> = None;
@@ -2025,6 +2077,7 @@ fn main() -> eframe::Result {
             "--prot" => tx_prot = args.next().and_then(|v| v.parse().ok()),
             // Show the SuperHAMDRM transmit card with this mode.
             "--super" => tx_super = args.next().and_then(|v| v.parse().ok()),
+            "--super-test" => tx_test = true,
             // Put this file into the transmit queue (for a screenshot).
             "--queue" => queue.extend(args.next().map(PathBuf::from)),
             // Set the TX switch to Voice, with LPC-10 (for a screenshot).
@@ -2070,6 +2123,7 @@ fn main() -> eframe::Result {
     if let Some(m) = tx_super {
         prefs.super_on = true;
         prefs.super_mode = m.min(LADDER.len() - 1);
+        prefs.super_test = tx_test;
     }
     if let Some(p) = tx_prot {
         prefs.protection = p.min(1);

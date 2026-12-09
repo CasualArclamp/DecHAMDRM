@@ -54,6 +54,9 @@ pub struct SuperSettings {
     pub clip: bool,
     /// Interleaver over this number of groups (one of `hamdrm_super::DEPTHS`).
     pub depth: usize,
+    /// SuperTEST: the message on the middle frequency pilot
+    /// (`hamdrm_core::testcarrier`).
+    pub test: bool,
 }
 
 impl Default for SuperSettings {
@@ -64,6 +67,7 @@ impl Default for SuperSettings {
             extra_pct: 20,
             clip: true,
             depth: 2,
+            test: false,
         }
     }
 }
@@ -264,6 +268,7 @@ impl TxJob {
         if !sup.clip {
             tx.transmitter().set_clip(None);
         }
+        tx.set_test(sup.test);
         // The interleaver ends a transmission with depth − 1 groups.
         let groups = sources.iter().map(|q| q.1).sum::<usize>() + sup.depth - 1;
         let group = tx.layout().frames * layout.mode.frame_samples();
@@ -527,6 +532,7 @@ mod tests {
             extra_pct: 25,
             clip: true,
             depth: 2,
+            test: true,
         };
         assert_eq!(sup.layout(&s).mode.guard(), Guard::Eighth);
         let (block, per) = sup.block(&s).unwrap();

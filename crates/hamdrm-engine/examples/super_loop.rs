@@ -92,6 +92,7 @@ fn main() {
         guard,
         extra_pct: 0,
         clip: std::env::var("NO_CLIP").is_err(),
+        test: std::env::var("LOOP_TEST").is_ok(),
         depth: std::env::var("LOOP_DEPTH")
             .ok()
             .and_then(|v| v.parse().ok())

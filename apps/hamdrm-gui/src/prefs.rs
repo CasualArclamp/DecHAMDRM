@@ -38,6 +38,8 @@ pub struct Prefs {
     pub super_extra: u32,
     /// Peak reduction in the SuperHAMDRM modes.
     pub super_clip: bool,
+    /// SuperTEST: SuperHAMDRM with the message on the middle frequency pilot.
+    pub super_test: bool,
     /// Interleaver over this number of groups (1, 2, 4 or 8).
     pub super_depth: usize,
     /// The large TX button sends voice (true) or the file queue (false).
@@ -83,6 +85,7 @@ impl Default for Prefs {
             super_guard: Guard::Standard,
             super_extra: 20,
             super_clip: true,
+            super_test: false,
             super_depth: 2,
             tx_voice: false,
         }
@@ -166,6 +169,7 @@ impl Prefs {
             .map_or(Guard::Standard, |g| g.0);
         p.super_extra = num("super_extra").map_or(20, |v| v as u32).min(200);
         p.super_clip = get("super_clip") != Some("0");
+        p.super_test = get("super_test") == Some("1");
         p.super_depth = num("super_depth")
             .map(|v| v as usize)
             .filter(|d| hamdrm_engine::DEPTHS.contains(d))
@@ -237,6 +241,7 @@ impl Prefs {
         );
         kv("super_extra", self.super_extra.to_string());
         kv("super_clip", u8::from(self.super_clip).to_string());
+        kv("super_test", u8::from(self.super_test).to_string());
         kv("super_depth", self.super_depth.to_string());
         kv(
             "tx_source",

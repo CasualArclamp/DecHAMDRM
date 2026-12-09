@@ -489,6 +489,121 @@ fn papr_sweep() {
     }
 }
 
+/// SuperTEST: a transmission with the message on the middle frequency pilot (or
+/// without it). Returns the good blocks, the blocks sent, and what the receiver
+/// knows about the carrier at the end.
+fn test_carrier_run(
+    mode: usize,
+    depth: usize,
+    carrier: bool,
+    groups: usize,
+    snr_db: Option<f64>,
+    seed: u64,
+    model: Option<&ChannelModel>,
+) -> (usize, usize, Option<hamdrm_core::testcarrier::TestState>) {
+    let mut rng = Rng::new(seed);
+    let layout = Layout::new(Mode::B, Bandwidth::Wide);
+    let mut tx = SuperTransmitter::with_depth(
+        layout,
+        mode,
+        "TEST1",
+        hamdrm_core::params::DEFAULT_DC_FREQ,
+        0.2,
+        depth,
+    )
+    .unwrap();
+    tx.set_test(carrier);
+    let block = tx.layout().modcod.payload_bytes();
+    let mut audio: Vec<f32> = vec![0.0; SAMPLE_RATE as usize / 2];
+    let mut sent = Vec::new();
+    let lead = rng.bytes(tx.group_bytes());
+    tx.push_group(&lead, &mut audio);
+    for _ in 0..groups {
+        let data = rng.bytes(tx.group_bytes());
+        tx.push_group(&data, &mut audio);
+        sent.extend(data.chunks(block).map(<[u8]>::to_vec));
+    }
+    tx.push_tail(&mut audio);
+    // The state of the carrier is read before the end of the signal.
+    let end = audio.len() - 2 * SAMPLE_RATE as usize;
+    let audio = impair(audio, snr_db, seed, model, &mut rng);
+    let mut rx = SuperReceiver::new(&ReceiverConfig::default());
+    let mut good = 0;
+    let mut state = None;
+    for (i, chunk) in audio.chunks(4800).enumerate() {
+        for ev in rx.push(chunk) {
+            if let SuperEvent::Group(g) = ev {
+                for b in g.blocks.into_iter().flatten() {
+                    good += usize::from(sent.contains(&b));
+                }
+            }
+        }
+        if i * 4800 < end {
+            state = rx.receiver().visuals().chain.test_state.or(state);
+        }
+    }
+    (good, sent.len(), state)
+}
+
+/// SuperTEST: the receiver finds the message carrier, reads mode and depth, and
+/// the blocks decode as without it. A plain signal gives no carrier.
+#[test]
+fn test_carrier() {
+    for (mode, depth) in [(3, 2), (10, 1)] {
+        let (good, sent, state) = test_carrier_run(mode, depth, true, 4, None, 3, None);
+        let state = state.expect("the test carrier");
+        eprintln!("mode {mode}: {good}/{sent} blocks, {state:?}");
+        assert_eq!(good, sent, "mode {mode}");
+        assert_eq!(usize::from(state.message.mode), mode);
+        assert_eq!(
+            hamdrm_super::DEPTHS[usize::from(state.message.depth)],
+            depth
+        );
+        assert!(
+            state.good >= 8 && state.good + 1 >= state.expected,
+            "{state:?}"
+        );
+    }
+    let (good, sent, state) = test_carrier_run(3, 1, false, 3, None, 3, None);
+    assert_eq!((good, sent, state), (sent, sent, None));
+}
+
+/// SuperTEST against the SNR: `TEST_MODES`, `TEST_SNR`, `TEST_CHANNELS` (awgn, good,
+/// poor ...), `TEST_GROUPS`. Prints the blocks with and without the carrier, and
+/// the messages.
+#[test]
+#[ignore]
+fn test_carrier_sweep() {
+    let list = |k: &str, d: &str| -> Vec<String> {
+        std::env::var(k)
+            .unwrap_or_else(|_| d.to_string())
+            .split(',')
+            .map(str::to_string)
+            .collect()
+    };
+    let groups: usize = list("TEST_GROUPS", "20")[0].parse().unwrap();
+    for ch in list("TEST_CHANNELS", "awgn") {
+        let model = hf_channel(&ch);
+        for mode in list("TEST_MODES", "0,3") {
+            let mode: usize = mode.parse().unwrap();
+            for snr in list("TEST_SNR", "-6,-4,-2,0,2,4") {
+                let snr: f64 = snr.parse().unwrap();
+                let (g1, n, state) =
+                    test_carrier_run(mode, 1, true, groups, Some(snr), 5, model.as_ref());
+                let (g0, _, _) =
+                    test_carrier_run(mode, 1, false, groups, Some(snr), 5, model.as_ref());
+                println!(
+                    "TESTC {ch} mode {mode:2} {snr:5.1} dB: blocks {g1}/{n} with, {g0}/{n} without; messages {}",
+                    state.map_or("carrier not found".to_string(), |s| format!(
+                        "{}/{} mode {}",
+                        s.good, s.expected, s.message.mode
+                    )),
+                );
+            }
+        }
+    }
+}
+
 /// The largest envelope power over the mean power, dB, after a sideband filter.
 fn peak_db(audio: &[f32]) -> f64 {
     let p: Vec<f64> = analytic_band(audio, Some((250.0, 2950.0)))

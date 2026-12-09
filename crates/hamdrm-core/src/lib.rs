@@ -14,6 +14,7 @@ pub mod mlc;
 pub mod params;
 pub mod rx;
 pub mod tables;
+pub mod testcarrier;
 pub mod tx;
 pub mod wftext;
 

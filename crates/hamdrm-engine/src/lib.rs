@@ -967,6 +967,7 @@ impl Worker {
             clip: true,
             // A request is short: no interleaver over groups.
             depth: 1,
+            test: false,
         };
         let mut s = s.clone();
         s.msc.layout = Layout::new(v.ofdm, s.msc.layout.bandwidth);

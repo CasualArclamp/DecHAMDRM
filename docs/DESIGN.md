@@ -933,6 +933,56 @@ with mode 3 depth 4, mode 10 depth 2 and mode 0 depth 2.
 
 Not checked: a radio path, and the moderate channel with fine SNR steps.
 
+### SuperTEST: a message on the 1475 Hz pilot (2026-12-09)
+
+A test of Rory's idea: one of the three frequency pilots carries slow BPSK data,
+as the TPS carriers of DVB-T do (`hamdrm_core::testcarrier`). The window has the
+transmit choice *SuperTEST* and a third constellation, *TEST*.
+
+- **The carrier** is the middle frequency pilot (1125 Hz above the DC carrier,
+  1475 Hz in the audio).
+- **The tone stays.** The frequency search (ours and that of EasyDRF, which we
+  ported) needs three tones of about the same power, so pure BPSK is not possible
+  there. The pilot cell P becomes P·(1 + j·a), a = ±1: the tone as before, and the
+  BPSK symbol at 90° to it with the same power.
+- **One bit is two OFDM symbols** in Manchester code, so the BPSK part has no
+  mean: 18.75 bit/s with the HamDRM guard of modes A and B.
+- **A message is 30 bits** (1.6 s): Barker code of 13 bits, mode (4 bits),
+  interleaver depth (2 bits), the frame of the group in which the message starts
+  (6 bits), CRC-5.
+- **The receiver** uses the mean of the last 8 symbols of the carrier as the phase
+  reference. It needs no channel estimate and no frame synchronisation, only the
+  OFDM symbols. It accepts the carrier after two messages in a row that agree.
+  Then it takes the BPSK part out of the cell, so the channel estimator gets a
+  plain pilot.
+
+Measured with `test_carrier_sweep` (mode B, 2.5 kHz, white noise): good messages
+of those expected.
+
+| SNR | Messages good | Mode 0 blocks | Mode 3 blocks |
+|---|---|---|---|
+| -4 dB and below | carrier not found (mode 0); 2 of 6 (mode 3) | none | none |
+| -3 dB | 51 % | all | none |
+| -2 dB | 63 % | all | none |
+| 0 dB | 86 % | all | none |
+| 2 dB | 97 % | all | all |
+| 4 dB | 100 % | all | all |
+
+- The blocks decode the same with and without the message (white noise, and the
+  good and poor HF channels: 13/20 against 13/20, 12/20 against 13/20, 20/20
+  against 20/20).
+- On the HF channels the message is good in 55 to 85 % of the cases at 4 and 8 dB:
+  a fade on this one carrier takes it away.
+- The group header tells the mode at a lower SNR than this message (mode 0
+  decodes all blocks at -3 dB, where half of the messages fail).
+- The message does not move the limit of the lock: the receiver reads it only
+  when it has the OFDM symbols.
+
+The message is shown only; the receiver does not use it for the groups. Not
+checked: EasyDRF, EasyPal and QSSTV with this signal (the carrier has 3 dB more
+power than the other two pilots, and its cells have an error for a receiver that
+uses them as pilots).
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.

@@ -49,6 +49,11 @@ pub struct ChainVisuals {
     pub snr_profile: Vec<(i32, Real)>,
     /// Carrier spacing, Hz.
     pub spacing_hz: Real,
+    /// SuperTEST: the BPSK part of the middle frequency pilot in the last symbols
+    /// (points at ±1 on the real axis when the carrier has a message).
+    pub test: Vec<Cplx>,
+    /// SuperTEST: the message carrier, when it is found.
+    pub test_state: Option<crate::testcarrier::TestState>,
 }
 
 /// Channel rows kept for the displays ([`ChainVisuals::chan_rows`]).
@@ -79,12 +84,15 @@ pub(super) struct ChainOutput {
     /// The frame alignment was lost while tracking (see `FrameSyncOutput`).
     pub alignment_lost: bool,
     pub frame_end: Option<FrameEnd>,
+    /// A SuperTEST message ended with this symbol.
+    pub test: Option<crate::testcarrier::TestMessage>,
 }
 
 pub(super) struct SymbolChain {
     map: Arc<CellMap>,
     ofdm: OfdmDemod,
     frame: FrameSync,
+    test: crate::testcarrier::TestCarrier,
     chanest: ChannelEstimator,
     cells: Vec<Cplx>,
     /// The most recent windows given to the channel estimator (samples, timing
@@ -126,6 +134,7 @@ impl SymbolChain {
                 f.set_averaged_monitor(cfg.pilot_lock);
                 f
             },
+            test: crate::testcarrier::TestCarrier::new(&map),
             chanest: ChannelEstimator::new(Arc::clone(&map)),
             cells: Vec::new(),
             recent: VecDeque::new(),
@@ -233,11 +242,15 @@ impl SymbolChain {
             sro_estimate: None,
             alignment_lost: false,
             frame_end: None,
+            test: None,
         };
         // `mem::take` moves the scratch buffer out of `self` (leaving an empty Vec)
         // so `self` can be borrowed again below; it is put back afterwards.
         let mut cells = std::mem::take(&mut self.cells);
         self.ofdm.demodulate(&win.samples, &mut cells);
+        // SuperTEST: read the message carrier; while it is found, the cell goes on
+        // as a plain pilot.
+        out.test = self.test.process(&mut cells, win.shift);
         let fs = self.frame.process(&cells, win.shift);
         out.sro_estimate = fs.sro_estimate;
         out.alignment_lost = fs.alignment_lost;
@@ -346,6 +359,8 @@ impl SymbolChain {
         v.pds = pds;
         v.pds_axis = Some(axis);
         v.snr_profile = self.chanest.snr_profile();
+        v.test = self.test.points();
+        v.test_state = self.test.state();
         v
     }
 
