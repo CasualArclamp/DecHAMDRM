@@ -79,6 +79,7 @@ fn main() {
         mode,
         guard,
         extra_pct: 0,
+        clip: true,
     };
 
     ea.send(Command::SendSuperFiles(vec![file], s.clone(), sup));

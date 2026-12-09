@@ -27,6 +27,32 @@ pub struct TxConfig {
     pub dc_freq: Real,
     /// RMS output level (full scale = 1.0).
     pub rms: Real,
+    /// Peak reduction; `None`: the plain OFDM signal.
+    pub clip: Option<Clip>,
+}
+
+/// Peak reduction by clipping and filtering (J. Armstrong, "Peak-to-average power
+/// reduction for OFDM by repeated clipping and frequency domain filtering",
+/// Electronics Letters 38, 2002).
+///
+/// An OFDM symbol is the sum of many carriers, so its envelope has peaks about
+/// 10 dB above the mean power. An SSB transmitter is limited by its peak power, so
+/// the mean power must stay that far below the limit. Each symbol is clipped at
+/// `ratio_db` above the mean power and then filtered in the frequency domain: all
+/// energy outside the carriers goes away, and the pilot and FAC cells get their
+/// exact values back. What stays is a small error on the MSC cells, which the code
+/// corrects. The filter lets the peaks grow again in part, so the two steps repeat
+/// `passes` times.
+///
+/// The envelope of the audio's analytic signal (which is the envelope of the SSB
+/// signal on the air) is the magnitude of the complex OFDM symbol, because all
+/// carriers are above 0 Hz: the clip acts on the true envelope.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clip {
+    /// The clip level above the mean power of the signal, dB.
+    pub ratio_db: Real,
+    /// Clip and filter passes (1 to 8 make sense).
+    pub passes: usize,
 }
 
 impl TxConfig {
@@ -38,6 +64,7 @@ impl TxConfig {
             ext: 0,
             dc_freq: crate::params::DEFAULT_DC_FREQ,
             rms: 0.2,
+            clip: None,
         }
     }
 }
@@ -55,6 +82,11 @@ pub struct Transmitter {
     phase: Real,
     gain: Real,
     work: Vec<Cplx>,
+    /// The cells of the symbol in work, before the clip.
+    cells: Vec<Cplx>,
+    /// For each FFT bin of the symbol in work: 0 = no carrier, 1 = MSC cell (takes
+    /// the clip error), 2 = a cell that keeps its exact value.
+    bin_kind: Vec<u8>,
 }
 
 impl Transmitter {
@@ -75,8 +107,63 @@ impl Transmitter {
             phase: 0.0,
             gain,
             work: vec![Cplx::new(0.0, 0.0); n],
+            cells: vec![Cplx::new(0.0, 0.0); n],
+            bin_kind: vec![0; n],
             map,
             cfg,
+        }
+    }
+
+    /// Set or remove the peak reduction, from the next frame on.
+    pub fn set_clip(&mut self, clip: Option<Clip>) {
+        self.cfg.clip = clip;
+    }
+
+    /// Clip and filter the symbol in `work` (time domain); `cells` and `bin_kind`
+    /// describe it in the frequency domain.
+    fn clip_symbol(&mut self, clip: Clip) {
+        let n = self.work.len();
+        // The IFFT has no scale factor: the mean power of a sample is the power of
+        // the cells of a symbol.
+        let limit = 10f64.powf(clip.ratio_db / 20.0) * self.map.avg_power_per_symbol.sqrt();
+        for _ in 0..clip.passes {
+            let mut clipped = false;
+            for v in &mut self.work {
+                let a = v.norm();
+                if a > limit {
+                    *v *= limit / a;
+                    clipped = true;
+                }
+            }
+            if !clipped {
+                return;
+            }
+            self.fft.forward(&mut self.work);
+            // A clip makes all carriers smaller by one factor and adds an error
+            // that does not depend on the cells (Bussgang). The pilots get their
+            // values back, so the MSC cells must get the factor back too: if not,
+            // the receiver, which scales by the pilots, sees QAM points that are
+            // too small.
+            let (mut num, mut den) = (0.0, 0.0);
+            for ((v, &kind), &cell) in self.work.iter().zip(&self.bin_kind).zip(&self.cells) {
+                if kind == 1 {
+                    num += (*v * cell.conj()).re;
+                    den += cell.norm_sqr();
+                }
+            }
+            let factor = if den > 0.0 {
+                (num / (den * n as Real)).clamp(0.5, 1.0)
+            } else {
+                1.0
+            };
+            for ((v, &kind), &cell) in self.work.iter_mut().zip(&self.bin_kind).zip(&self.cells) {
+                *v = match kind {
+                    0 => Cplx::new(0.0, 0.0),
+                    1 => *v / (n as Real * factor),
+                    _ => cell,
+                };
+            }
+            self.fft.inverse(&mut self.work);
         }
     }
 
@@ -159,6 +246,7 @@ impl Transmitter {
         let w = 2.0 * PI * self.cfg.dc_freq / f64::from(SAMPLE_RATE);
         for s in 0..self.map.symbols_per_frame {
             self.work.iter_mut().for_each(|v| *v = Cplx::new(0.0, 0.0));
+            self.bin_kind.iter_mut().for_each(|k| *k = 0);
             for (c, (&ty, &pilot)) in self
                 .map
                 .symbol_cells(s)
@@ -176,9 +264,17 @@ impl Transmitter {
                     pilot
                 };
                 let k = self.map.carrier_index(c);
-                self.work[k.rem_euclid(n as i32) as usize] = v;
+                let bin = k.rem_euclid(n as i32) as usize;
+                self.work[bin] = v;
+                self.bin_kind[bin] = if ty.is_msc() { 1 } else { 2 };
+            }
+            if self.cfg.clip.is_some() {
+                self.cells.copy_from_slice(&self.work);
             }
             self.fft.inverse(&mut self.work);
+            if let Some(clip) = self.cfg.clip {
+                self.clip_symbol(clip);
+            }
             // Cyclic prefix then useful part, shifted up by F_dc.
             for i in (n - g..n).chain(0..n) {
                 let z = self.work[i] * Cplx::from_polar(self.gain, self.phase);
@@ -191,7 +287,25 @@ impl Transmitter {
     }
 }
 
+/// The peak reduction of each SuperHAMDRM mode: the clip level, dB above the mean
+/// power, with 8 passes. A strong code takes a hard clip; 64-QAM at a high rate
+/// takes little. Each level costs 0.5 dB or less at the receiver (measured for
+/// modes 1, 3, 4, 6, 8, 10 and 11 in white noise, `docs/DESIGN.md`, *Peak
+/// reduction*; the others have the level of their neighbour).
+const SUPER_CLIP_DB: [Real; 12] = [5.0, 5.0, 5.0, 5.0, 6.0, 6.0, 6.0, 7.0, 7.0, 7.0, 7.0, 8.0];
+
+/// The peak reduction that [`SuperTransmitter`] uses for ladder mode `mode`.
+pub fn super_clip(mode: usize) -> Option<Clip> {
+    SUPER_CLIP_DB.get(mode).map(|&ratio_db| Clip {
+        ratio_db,
+        passes: 8,
+    })
+}
+
 /// Transmitter of a SuperHAMDRM mode: groups of payload bytes → audio.
+///
+/// The peak reduction of the mode ([`super_clip`]) is on; `transmitter().set_clip`
+/// changes it.
 ///
 /// The OFDM signal, pilots and FAC are those of [`Transmitter`]; the MSC cells come
 /// from `hamdrm_super` (LDPC + BCH, group header, cell interleaver).
@@ -225,6 +339,7 @@ impl SuperTransmitter {
         let mut cfg = TxConfig::new(msc, label);
         cfg.dc_freq = dc_freq;
         cfg.rms = rms;
+        cfg.clip = super_clip(mode);
         let tx = Transmitter::new(cfg);
         let enc = hamdrm_super::GroupEncoder::new(mode, tx.msc_cells())?;
         Some(Self { tx, enc })
@@ -263,11 +378,23 @@ impl SuperTransmitter {
         }
     }
 
-    /// End a transmission: one more frame (pilots, FAC and cells without data). The
+    /// End a transmission: one more frame (pilots, FAC and cells without data: random
+    /// QPSK). The
     /// receiver needs the symbols after a frame to estimate the channel in it, so
     /// without this frame the last group can lose its last frame.
     pub fn push_tail(&mut self, out: &mut Vec<f32>) {
-        let cells = vec![Cplx::new(1.0, 0.0); self.tx.msc_cells()];
+        // Random QPSK cells: equal cells would add up to one large peak.
+        let mut x: u32 = 0x1234_5678;
+        let cells: Vec<Cplx> = (0..self.tx.msc_cells())
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = std::f64::consts::FRAC_1_SQRT_2;
+                Cplx::new(
+                    if x & 0x8000_0000 == 0 { v } else { -v },
+                    if x & 0x4000_0000 == 0 { v } else { -v },
+                )
+            })
+            .collect();
         let ext = crate::fac::EXT_SUPER | self.enc.layout().mode as u8;
         self.tx.push_cells(&cells, ext, out);
     }

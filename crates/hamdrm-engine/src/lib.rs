@@ -946,6 +946,7 @@ impl Worker {
             mode: v.mode,
             guard: v.ofdm.guard(),
             extra_pct: 0,
+            clip: true,
         };
         let mut s = s.clone();
         s.msc.layout = Layout::new(v.ofdm, s.msc.layout.bandwidth);

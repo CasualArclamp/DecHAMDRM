@@ -9,7 +9,7 @@ use decdrm_core::dsp::fft::Fft;
 use hamdrm_core::params::{Bandwidth, Guard, Layout, Mode, SAMPLE_RATE};
 use hamdrm_core::rx::superrx::{SuperEvent, SuperReceiver};
 use hamdrm_core::rx::{ReceiverConfig, SNR_REF_BW_HZ};
-use hamdrm_core::tx::SuperTransmitter;
+use hamdrm_core::tx::{Clip, SuperTransmitter};
 use hamdrm_core::{Cplx, Real};
 use hamdrm_data::superfile::{FileEvent, FileReceiver, FileSender, SuperFile};
 
@@ -57,6 +57,31 @@ fn hf_channel(name: &str) -> Option<ChannelModel> {
 /// The channel on the analytic signal of the audio (exact, by FFT), as in
 /// `loopback.rs`.
 fn fade(audio: &[f32], model: &ChannelModel, seed: u64) -> Vec<f32> {
+    let v = analytic(audio);
+    let cfg = ChannelConfig {
+        model: model.clone(),
+        snr_db: None,
+        freq_offset_hz: 0.0,
+        sample_rate_offset_ppm: 0.0,
+        seed,
+    };
+    let mut sim = ChannelSimulator::with_reference(1.0, SNR_REF_BW_HZ, SNR_REF_BW_HZ, cfg);
+    let mut out = Vec::new();
+    for c in v.chunks(4096) {
+        sim.process(c, &mut out);
+    }
+    out.iter().map(|c| c.re as f32).collect()
+}
+
+/// The analytic signal of the audio (exact, by FFT). Its magnitude is the envelope
+/// of the SSB signal that a transmitter makes from the audio.
+fn analytic(audio: &[f32]) -> Vec<Cplx> {
+    analytic_band(audio, None)
+}
+
+/// As [`analytic`], after a filter that passes `band` (Hz) only: the sideband
+/// filter of a transmitter.
+fn analytic_band(audio: &[f32], band: Option<(f64, f64)>) -> Vec<Cplx> {
     let n = audio.len();
     let mut fft = Fft::new(n);
     let mut v: Vec<Cplx> = audio
@@ -72,22 +97,25 @@ fn fade(audio: &[f32], model: &ChannelModel, seed: u64) -> Vec<f32> {
         } else {
             0.0
         };
+        let hz = k as f64 * f64::from(SAMPLE_RATE) / n as f64;
+        let w = match band {
+            Some((lo, hi)) if hz < lo || hz > hi => 0.0,
+            _ => w,
+        };
         *c *= w / n as Real;
     }
     fft.inverse(&mut v);
-    let cfg = ChannelConfig {
-        model: model.clone(),
-        snr_db: None,
-        freq_offset_hz: 0.0,
-        sample_rate_offset_ppm: 0.0,
-        seed,
-    };
-    let mut sim = ChannelSimulator::with_reference(1.0, SNR_REF_BW_HZ, SNR_REF_BW_HZ, cfg);
-    let mut out = Vec::new();
-    for c in v.chunks(4096) {
-        sim.process(c, &mut out);
-    }
-    out.iter().map(|c| c.re as f32).collect()
+    v
+}
+
+/// The peak reduction of a test run: `SUPER_CLIP` = "ratio_db,passes".
+fn env_clip() -> Option<Clip> {
+    let v = std::env::var("SUPER_CLIP").ok()?;
+    let (r, p) = v.split_once(',')?;
+    Some(Clip {
+        ratio_db: r.parse().ok()?,
+        passes: p.parse().ok()?,
+    })
 }
 
 /// The channel after the transmitter: `audio` is 0.5 s of silence and then the
@@ -207,6 +235,7 @@ fn run_channel(
 ) -> (usize, usize, usize) {
     let mut rng = Rng::new(seed);
     let mut tx = SuperTransmitter::new(layout, mode, "TEST1").unwrap();
+    tx.transmitter().set_clip(env_clip());
     let mut audio: Vec<f32> = vec![0.0; SAMPLE_RATE as usize / 2];
     let mut sent = Vec::new();
     let block = tx.layout().modcod.payload_bytes();
@@ -364,6 +393,148 @@ fn file_sweep() {
                 }
             }
         }
+    }
+}
+
+/// The peak-to-mean ratio of the envelope against the clip level and the number
+/// of passes. `PAPR_MODES` (default 3,10), `PAPR_GROUPS` (default 12).
+#[test]
+#[ignore]
+fn papr_sweep() {
+    let modes = std::env::var("PAPR_MODES").unwrap_or_else(|_| "3,10".into());
+    let groups: usize = std::env::var("PAPR_GROUPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let m = Mode::all_guards()[std::env::var("SUPER_GUARD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)];
+    // `PAPR_BAND` = "lo,hi" in Hz: measure after a sideband filter.
+    let band = std::env::var("PAPR_BAND").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    });
+    let mut cases: Vec<Option<Clip>> = vec![None];
+    let list = |k: &str, d: &str| -> Vec<f64> {
+        std::env::var(k)
+            .unwrap_or_else(|_| d.into())
+            .split(',')
+            .filter_map(|v| v.parse().ok())
+            .collect()
+    };
+    for passes in list("PAPR_PASSES", "1,2,4,8") {
+        for ratio_db in list("PAPR_RATIOS", "7,6,5,4,3,2") {
+            cases.push(Some(Clip {
+                ratio_db,
+                passes: passes as usize,
+            }));
+        }
+    }
+    for mode in modes.split(',') {
+        let mode: usize = mode.parse().unwrap();
+        for clip in &cases {
+            let mut rng = Rng::new(5);
+            let mut tx =
+                SuperTransmitter::new(Layout::new(m, Bandwidth::Wide), mode, "TEST1").unwrap();
+            tx.transmitter().set_clip(*clip);
+            let mut audio = Vec::new();
+            for _ in 0..groups {
+                let data = rng.bytes(tx.group_bytes());
+                tx.push_group(&data, &mut audio);
+            }
+            let mut p: Vec<f64> = analytic_band(&audio, band)
+                .iter()
+                .map(|c| c.norm_sqr())
+                .collect();
+            // Without the ends, where the FFT of a cut signal rings.
+            let p = &mut p[4800..audio.len() - 4800];
+            let mean = p.iter().sum::<f64>() / p.len() as f64;
+            p.sort_by(f64::total_cmp);
+            let db = |v: f64| 10.0 * (v / mean).log10();
+            let at = |q: f64| db(p[((p.len() as f64) * (1.0 - q)) as usize]);
+            println!(
+                "PAPR {m} mode {mode:2} clip {:>9}: mean {:+.2} dB, 1e-2 {:.2}, 1e-3 {:.2}, 1e-4 {:.2}, max {:.2} dB",
+                clip.map_or("off".into(), |c| format!(
+                    "{:.0} dB x{}",
+                    c.ratio_db, c.passes
+                )),
+                // The mean power against the level that was asked for (RMS 0.2;
+                // the analytic signal has twice the power of the audio).
+                10.0 * (mean / (2.0 * 0.2 * 0.2)).log10(),
+                at(1e-2),
+                at(1e-3),
+                at(1e-4),
+                db(p[p.len() - 1]),
+            );
+        }
+    }
+}
+
+/// The largest envelope power over the mean power, dB, after a sideband filter.
+fn peak_db(audio: &[f32]) -> f64 {
+    let p: Vec<f64> = analytic_band(audio, Some((250.0, 2950.0)))
+        .iter()
+        .map(|c| c.norm_sqr())
+        .collect();
+    let p = &p[4800..p.len() - 4800];
+    let mean = p.iter().sum::<f64>() / p.len() as f64;
+    10.0 * (p.iter().copied().fold(0.0, f64::max) / mean).log10()
+}
+
+/// The peak reduction is on by default: the peak is lower by 2 dB or more for the
+/// same mean power, the level is the same, and the blocks decode.
+#[test]
+fn peak_reduction() {
+    let layout = Layout::new(Mode::B, Bandwidth::Wide);
+    for mode in [1, 6, 10] {
+        let make = |clip: bool| {
+            let mut rng = Rng::new(9);
+            let mut tx = SuperTransmitter::new(layout, mode, "TEST1").unwrap();
+            if !clip {
+                tx.transmitter().set_clip(None);
+            }
+            let mut audio = Vec::new();
+            let mut sent = Vec::new();
+            for _ in 0..4 {
+                let data = rng.bytes(tx.group_bytes());
+                tx.push_group(&data, &mut audio);
+                sent.push(data);
+            }
+            tx.push_tail(&mut audio);
+            (audio, sent, tx.layout().modcod.payload_bytes())
+        };
+        let (plain, _, _) = make(false);
+        let (audio, sent, block) = make(true);
+        let rms = |a: &[f32]| {
+            (a.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / a.len() as f64).sqrt()
+        };
+        let (before, after) = (peak_db(&plain), peak_db(&audio));
+        eprintln!("mode {mode}: peak {before:.2} dB -> {after:.2} dB");
+        assert!(
+            after < before - 2.0,
+            "mode {mode}: {before:.2} -> {after:.2}"
+        );
+        assert!(
+            (rms(&audio) / rms(&plain) - 1.0).abs() < 0.03,
+            "mode {mode}: level"
+        );
+        // The receiver gets all blocks after the first group.
+        let mut rx = SuperReceiver::new(&ReceiverConfig::default());
+        let mut good = 0;
+        let mut padded = audio.clone();
+        padded.extend(std::iter::repeat_n(0.0, 48_000));
+        for chunk in padded.chunks(4800) {
+            for ev in rx.push(chunk) {
+                if let SuperEvent::Group(g) = ev {
+                    for b in g.blocks.into_iter().flatten() {
+                        good += usize::from(sent.iter().any(|s| s.chunks(block).any(|c| c == b)));
+                    }
+                }
+            }
+        }
+        let per = sent[0].len() / block;
+        assert!(good >= 3 * per, "mode {mode}: {good} blocks");
     }
 }
 

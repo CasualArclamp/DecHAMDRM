@@ -410,6 +410,8 @@ This replaces the plan in *Better-FEC modes* above.
 10. [~] Window: done (see *The window*). Open: command line, interop check that
     EasyDRF ignores the new modes.
 
+11. [x] Peak reduction in the transmitter (see *Peak reduction*).
+
 ### The codec (step 1)
 
 The codes are the DVB-S2 and DVB-S2X short codes (16 200 bits, 17 rates from 1/4 to
@@ -791,6 +793,68 @@ mode 3 and guard 1/8, mode 6 and the HamDRM guard, mode 1 and guard 1/16.
 Not checked: the buttons themselves by hand (the test sends the same commands),
 a radio path, and a diversity (I/Q) input, which has no SuperHAMDRM receiver yet
 (step 9).
+
+### Peak reduction (step 11, 2026-12-09)
+
+An OFDM signal has peaks about 10 dB above its mean power. An SSB transmitter is
+limited by its peak power, so a lower peak lets the mean power go up.
+`hamdrm_core::tx::Clip` is clip and filter (Armstrong 2002) on each OFDM symbol:
+
+1. Clip the complex symbol at a level above the mean power.
+2. Go to the frequency domain. Remove all energy outside the carriers. Give the
+   pilot and FAC cells their exact values back.
+3. Divide the MSC cells by the factor that the clip made them smaller by (if not,
+   the receiver, which scales by the pilots, sees QAM points that are too small).
+4. Do steps 1 to 3 again, 8 times in all, because the filter lets peaks grow again.
+
+The receiver does not change. The signal stays in its band, and the pilots and the
+FAC are exact, so a HamDRM receiver synchronises as before. The MSC cells get a
+small error that the code corrects. The magnitude of the complex symbol is the
+envelope of the SSB signal, because all carriers are above 0 Hz.
+
+Measured with `papr_sweep` and `fading_sweep` in `tests/superloop.rs` (mode B,
+guard 1/8, white noise, peak after a 250 to 2950 Hz sideband filter, 8 passes).
+"Peak" is the level that the envelope is above for 1 sample in 10 000. Without the
+clip it is 9.4 dB, and the largest sample is about 11 dB.
+
+| Clip level | Peak | Largest | Peak gain |
+|---|---|---|---|
+| 8 dB | 8.4 dB | 8.8 dB | 1.0 dB |
+| 7 dB | 7.6 dB | 8.0 dB | 1.8 dB |
+| 6 dB | 6.9 dB | 7.7 dB | 2.5 dB |
+| 5 dB | 6.3 dB | 7.3 dB | 3.1 dB |
+| 4 dB | 5.9 dB | 7.2 dB | 3.5 dB |
+| 3 dB | 5.7 dB | 7.0 dB | 3.7 dB |
+
+Loss at the receiver (the move of the SNR where all blocks decode), in dB; "-" is
+no decode in the range of the test, and an empty cell is not measured:
+
+| Mode | 8 dB | 7 dB | 6 dB | 5 dB | 4 dB | 3 dB |
+|---|---|---|---|---|---|---|
+| 1, QPSK 1/4 | | | | 0.25 | 0.5 | |
+| 3, QPSK 1/2 | | 0 | 0 | 0.25 | 0.5 | 1.25 |
+| 4, QPSK 3/4 | | | 0 | 0.25 | | |
+| 6, 16-QAM 1/2 | | 0.25 | 0.25 | 0.5 | 1.5 | - |
+| 8, 16-QAM 3/4 | | 0.25 | 0.75 | 1.75 | - | - |
+| 10, 64-QAM 2/3 | 0.25 | 0.5 | 2.5 | - | - | - |
+| 11, 64-QAM 3/4 | 0 | 0.75 | | | | |
+
+The levels in use (`SUPER_CLIP_DB`): 5 dB for modes 0 to 3, 6 dB for modes 4 to 6,
+7 dB for modes 7 to 10, 8 dB for mode 11. The net gain (peak gain less the loss) is
+about 2.8 dB for modes 0 to 3, 2.2 dB for 4 to 6, 1.3 to 1.5 dB for 7 to 10 and
+0.9 dB for mode 11. The steps of the loss figures are 0.25 dB. Modes 0, 2, 5, 7
+and 9 have the level of a neighbour and are not measured.
+
+The peak reduction is on by default for the SuperHAMDRM modes; the window has the
+switch *Peaks: reduce* and the preference `super_clip`. The HamDRM modes do not use
+it (`TxConfig::clip` is there). The test `peak_reduction` found that the last frame
+of a transmission had equal data cells, which made one peak of 12.9 dB; that frame
+now has random QPSK cells.
+
+Not checked: fading channels, and a real transmitter. The gain is real only if the
+operator sets the drive by the peak (ALC at its start). The audio path of the
+radio must not change the phase response much: a steep audio filter makes the
+peaks grow again in part.
 
 ## Open items
 

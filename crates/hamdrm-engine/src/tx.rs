@@ -50,6 +50,8 @@ pub struct SuperSettings {
     pub guard: Guard,
     /// Repair blocks sent with a file, in percent of the file.
     pub extra_pct: u32,
+    /// Peak reduction (`hamdrm_core::tx::super_clip`).
+    pub clip: bool,
 }
 
 impl Default for SuperSettings {
@@ -58,6 +60,7 @@ impl Default for SuperSettings {
             mode: 3,
             guard: Guard::Standard,
             extra_pct: 20,
+            clip: true,
         }
     }
 }
@@ -253,7 +256,10 @@ impl TxJob {
         sup: &SuperSettings,
     ) -> Option<Self> {
         let layout = sup.layout(s);
-        let tx = SuperTransmitter::with_level(layout, sup.mode, &s.call, s.dc_freq, s.rms)?;
+        let mut tx = SuperTransmitter::with_level(layout, sup.mode, &s.call, s.dc_freq, s.rms)?;
+        if !sup.clip {
+            tx.transmitter().set_clip(None);
+        }
         let groups: usize = sources.iter().map(|q| q.1).sum();
         let group = tx.layout().frames * layout.mode.frame_samples();
         let total = groups * group + layout.mode.frame_samples();
@@ -514,6 +520,7 @@ mod tests {
             mode: 6,
             guard: Guard::Eighth,
             extra_pct: 25,
+            clip: true,
         };
         assert_eq!(sup.layout(&s).mode.guard(), Guard::Eighth);
         let (block, per) = sup.block(&s).unwrap();

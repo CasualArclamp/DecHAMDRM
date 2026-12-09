@@ -136,6 +136,7 @@ impl App {
             mode: self.prefs.super_mode,
             guard: self.prefs.super_guard,
             extra_pct: self.prefs.super_extra,
+            clip: self.prefs.super_clip,
         }
     }
 
@@ -668,6 +669,16 @@ impl App {
              needs as many good blocks as the file has, whichever they are.",
         );
         ui.add(egui::Slider::new(&mut self.prefs.super_extra, 0..=100).suffix(" %"));
+        ui.end_row();
+        ui.label("Peaks");
+        ui.checkbox(&mut self.prefs.super_clip, "reduce")
+            .on_hover_text(
+                "Clips the peaks of the signal and filters it. For the same mean power \
+                 the peak is 3 dB lower in the BPSK and QPSK modes, 2.5 dB in 16-QAM and \
+                 1 to 2 dB in 64-QAM, so the drive can go up by that much before the \
+                 transmitter limits. The cost at the receiver is 0.5 dB or less. The \
+                 level setting stays the mean level.",
+            );
         ui.end_row();
     }
 
