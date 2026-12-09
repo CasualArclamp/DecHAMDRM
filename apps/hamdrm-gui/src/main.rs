@@ -955,18 +955,6 @@ impl App {
             ui.label(RichText::new("drop files here or add them").color(FAINT));
         }
         ui.horizontal(|ui| {
-            let send = ui.add_enabled(
-                !busy && !self.queue.is_empty(),
-                egui::Button::new(RichText::new("Send").strong()),
-            );
-            if send.clicked() {
-                let files = std::mem::take(&mut self.queue);
-                self.engine.send(if sup_on {
-                    Command::SendSuperFiles(files, s.clone(), sup)
-                } else {
-                    Command::SendFiles(files, s.clone())
-                });
-            }
             if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() {
                 self.engine.send(Command::StopTx);
                 self.tuning = false;
@@ -1050,25 +1038,6 @@ impl App {
         let neural_missing = self.prefs.voice == VoiceKind::Neural && !self.view.neural_ready;
         if neural_missing {
             ui.label(RichText::new("neural voice weights not downloaded (Settings)").color(WARN));
-        }
-        let voice_busy = busy && !self.voice_on;
-        let talk = ui.add_enabled(
-            !voice_busy && !neural_missing,
-            egui::Button::new(
-                RichText::new(if self.voice_on {
-                    "■ Stop talking"
-                } else {
-                    "● Talk"
-                })
-                .strong(),
-            )
-            .selected(self.voice_on),
-        );
-        if talk.clicked() {
-            self.voice_on = !self.voice_on;
-            self.voice_since = None;
-            self.engine
-                .send(Command::Voice(self.voice_on, s.clone(), self.prefs.voice));
         }
         // The large TX button: it sends what the switch selects.
         ui.add_space(8.0);
