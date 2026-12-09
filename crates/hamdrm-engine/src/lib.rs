@@ -126,6 +126,9 @@ pub enum Command {
     /// Waterfall text (callsign or a short message).
     SendWaterfall(String, TxSettings),
     Tune(bool, TxSettings),
+    /// The next transmission that a command starts goes into this WAV file (48 kHz,
+    /// mono, 16 bit) and not to the sound output. Nothing is keyed.
+    ToFile(PathBuf),
     StopTx,
     /// Change the input (restarts the receiver).
     SetInput(Input),
@@ -422,6 +425,8 @@ struct Worker {
     sup_id: u8,
     /// The last "signal at" line of the log: frequency and time.
     last_signal: Option<(f64, Instant)>,
+    /// The next transmission goes into this WAV file.
+    to_file: Option<PathBuf>,
     /// Transmit waterfall rows that wait for their sound, with the time to show.
     tx_rows: VecDeque<(Instant, Vec<f32>)>,
     /// When the first samples of this transmission went to the output.
@@ -476,6 +481,7 @@ impl Worker {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_millis() as u8),
             last_signal: None,
+            to_file: None,
             tx_rows: VecDeque::new(),
             tx_clock: None,
             tx_written: 0,
@@ -792,6 +798,7 @@ impl Worker {
                     self.stop_tx();
                 }
             }
+            Command::ToFile(path) => self.to_file = Some(path),
             Command::StopTx => self.stop_tx(),
             Command::Voice(true, s, kind) => self.start_voice(s, kind),
             Command::Voice(false, ..) => {
@@ -1069,6 +1076,10 @@ impl Worker {
     }
 
     fn start_job(&mut self, job: TxJob, what: String) {
+        if let Some(path) = self.to_file.take() {
+            self.render(job, &what, &path);
+            return;
+        }
         if self.job.is_some() {
             self.log("busy transmitting");
             return;
@@ -1087,6 +1098,44 @@ impl Worker {
         }
         self.log(format!("TX {what} ({:.1} s)", job.total_s()));
         self.job = Some(job.with_label(what));
+    }
+
+    /// Write a whole transmission into a WAV file.
+    fn render(&mut self, mut job: TxJob, what: &str, path: &Path) {
+        if job.total_s() <= 0.0 {
+            self.log(format!("{what}: only files and text go to a WAV file"));
+            return;
+        }
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let result = (|| -> Result<usize, hound::Error> {
+            let mut w = hound::WavWriter::create(path, spec)?;
+            let mut n = 0;
+            while !job.finished() {
+                let block = job.next_block(48_000);
+                if block.is_empty() {
+                    break;
+                }
+                n += block.len();
+                for v in block {
+                    w.write_sample((v.clamp(-1.0, 1.0) * 32767.0).round() as i16)?;
+                }
+            }
+            w.finalize()?;
+            Ok(n)
+        })();
+        match result {
+            Ok(n) => self.log(format!(
+                "{what}: {:.1} s written to {}",
+                n as f64 / f64::from(RATE),
+                path.display()
+            )),
+            Err(e) => self.log(format!("{}: {e}", path.display())),
+        }
     }
 
     fn stop_tx(&mut self) {

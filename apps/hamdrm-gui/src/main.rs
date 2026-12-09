@@ -97,6 +97,8 @@ struct App {
     started: Instant,
     /// Test: send the queue at this time after the start.
     send_after: Option<f64>,
+    /// Test: the WAV file for that transmission.
+    send_to: Option<PathBuf>,
     /// Test: print the frames in each second (start of the second, frames).
     fps: Option<(Instant, u32)>,
     shot: Option<Shot>,
@@ -143,6 +145,20 @@ impl App {
             clip: self.prefs.super_clip,
             depth: self.prefs.super_depth,
         }
+    }
+
+    /// Send the file queue: to the sound output, or into a WAV file.
+    fn send_queue(&mut self, to_file: Option<PathBuf>) {
+        let files = std::mem::take(&mut self.queue);
+        let s = self.settings();
+        if let Some(path) = to_file {
+            self.engine.send(Command::ToFile(path));
+        }
+        self.engine.send(if self.prefs.super_on {
+            Command::SendSuperFiles(files, s, self.super_settings())
+        } else {
+            Command::SendFiles(files, s)
+        });
     }
 
     /// After pressing Talk the engine needs a moment to start the job.
@@ -995,6 +1011,25 @@ impl App {
             if ui.toggle_value(&mut self.tuning, "Tune").changed() {
                 self.engine.send(Command::Tune(self.tuning, s.clone()));
             }
+            let to_file = ui
+                .add_enabled(
+                    !busy && !self.queue.is_empty(),
+                    egui::Button::new("TX to file…"),
+                )
+                .on_hover_text(
+                    "Writes the transmission of the queue into a WAV file (48 kHz, \
+ \
+                     mono). Nothing goes to the sound output and nothing is keyed.",
+                )
+                .on_disabled_hover_text("Add a file first.");
+            if to_file.clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("WAV", &["wav"])
+                    .set_file_name("dechamdrm-tx.wav")
+                    .save_file()
+            {
+                self.send_queue(Some(path));
+            }
         });
         if sup_on && let Some(sent) = self.view.super_sent.clone() {
             // A repeat: new blocks of the last file. A request sets the number.
@@ -1128,12 +1163,7 @@ impl App {
                 self.engine
                     .send(Command::Voice(true, s.clone(), self.prefs.voice));
             } else {
-                let files = std::mem::take(&mut self.queue);
-                self.engine.send(if sup_on {
-                    Command::SendSuperFiles(files, s.clone(), sup)
-                } else {
-                    Command::SendFiles(files, s.clone())
-                });
+                self.send_queue(None);
             }
         }
         // BSR requests
@@ -1749,13 +1779,8 @@ impl eframe::App for App {
             .is_some_and(|t| self.started.elapsed().as_secs_f64() >= t)
         {
             self.send_after = None;
-            let files = std::mem::take(&mut self.queue);
-            let s = self.settings();
-            self.engine.send(if self.prefs.super_on {
-                Command::SendSuperFiles(files, s, self.super_settings())
-            } else {
-                Command::SendFiles(files, s)
-            });
+            let to = self.send_to.take();
+            self.send_queue(to);
         }
         if let Some((t, n)) = &mut self.fps {
             *n += 1;
@@ -1976,6 +2001,7 @@ fn main() -> eframe::Result {
     let mut tx_super: Option<usize> = None;
     let mut tx_voice = false;
     let mut send_after: Option<f64> = None;
+    let mut send_to: Option<PathBuf> = None;
     let mut test_output: Option<String> = None;
     let mut fps = false;
     let mut queue: Vec<PathBuf> = Vec::new();
@@ -2007,6 +2033,8 @@ fn main() -> eframe::Result {
             // device (an unattended run has no output without it), and print the
             // frames of the window in each second.
             "--send-after" => send_after = args.next().and_then(|v| v.parse().ok()),
+            // With --send-after: write the transmission into this WAV file.
+            "--send-to" => send_to = args.next().map(PathBuf::from),
             "--output" => test_output = args.next(),
             "--fps" => fps = true,
             "--hybrid-fetch" => hybrid_fetch = true,
@@ -2138,6 +2166,7 @@ fn main() -> eframe::Result {
                 ports: Vec::new(),
                 started: Instant::now(),
                 send_after,
+                send_to,
                 fps: fps.then(|| (Instant::now(), 0)),
                 shot: shot_path.map(|path| Shot {
                     path,

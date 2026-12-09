@@ -872,6 +872,11 @@ steps in which the sound device takes its data. Each row now waits until its
 sound plays (a clock from the first sample of the transmission). The window flags
 `--send-after S`, `--output DEVICE` and `--fps` are for tests of this.
 
+**TX to file.** The button *TX to file…* writes the transmission of the queue
+into a WAV file (48 kHz, mono, 16 bit) with `Command::ToFile`; nothing goes to the
+sound output and nothing is keyed. It works for HamDRM and SuperHAMDRM files, not
+for voice. Test flags: `--send-after S --send-to FILE.wav`.
+
 Not checked: fading channels, and a real transmitter. The gain is real only if the
 operator sets the drive by the peak (ALC at its start). The audio path of the
 radio must not change the phase response much: a steep audio filter makes the
