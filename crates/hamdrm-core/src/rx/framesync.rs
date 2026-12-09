@@ -309,6 +309,20 @@ impl FrameSync {
         }
     }
 
+    /// Start in the tracking state: the next symbol is symbol 0 of a frame (the
+    /// caller knows the frame timing, from before a change of the guard
+    /// interval).
+    pub fn start_aligned(&mut self) {
+        self.init_frame_sync = false;
+        self.acquisition = false;
+        self.frame_sync_ok = true;
+        self.bad_frame_sync = false;
+        self.sym_counter = 0;
+        self.mismatches = 0;
+        self.have_old = false;
+        self.state = FrameSyncState::Locked;
+    }
+
     /// Adopt a new carrier layout (spectrum occupancy change) while keeping the
     /// frame alignment and frequency-tracking state.
     pub fn reconfigure(&mut self, map: &CellMap) {

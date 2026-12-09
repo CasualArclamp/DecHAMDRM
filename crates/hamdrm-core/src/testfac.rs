@@ -13,6 +13,10 @@
 //! | 7 | frames 0 to 8: this character of the label; frame 9: SuperHAMDRM mode (4 bits), interleaver depth code (2 bits), 0 |
 //! | 8 | DRM CRC-8 of the 12 bits before it, with 4 zero bits in front |
 //!
+//! The frame numbers 13, 14 and 15 say that the guard interval changes after 2,
+//! 1 or 0 more frames; the 7 bits are then the code of the new guard interval
+//! (`Fac::guard_note`).
+//!
 //! The code is a linear (45, 20) code with a generator matrix from a fixed
 //! random sequence. The cells are ±1 on the real axis (plain BPSK: a rotation
 //! by π/4 gives nothing in OFDM, where each carrier has its own phase).
@@ -93,7 +97,7 @@ impl TestFac {
             },
             payload: (word & 127) as u8,
         };
-        (fac.index < CYCLE && fac.info() == info).then_some(fac)
+        ((fac.index < CYCLE || fac.index >= 13) && fac.info() == info).then_some(fac)
     }
 
     /// The 45 FAC cells.
@@ -149,7 +153,7 @@ impl TestFacAssembler {
     pub fn push(&mut self, fac: &TestFac) {
         if fac.index < 9 {
             self.chars[usize::from(fac.index)] = Some(fac.payload);
-        } else {
+        } else if fac.index == 9 {
             self.mode = Some((fac.payload >> 3, fac.payload >> 1 & 3));
         }
     }

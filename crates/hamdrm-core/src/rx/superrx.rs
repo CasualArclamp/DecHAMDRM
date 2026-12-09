@@ -34,6 +34,9 @@ pub struct SuperReceiver {
     quiet_frames: usize,
     /// The last SuperTEST message and the time of the end of its last frame.
     test: Option<(crate::testcarrier::TestMessage, Real)>,
+    /// Seconds of frames that the receiver did not give out and that are not
+    /// frames of a group (the frame without data before a change of the guard).
+    skip_s: Real,
     /// Use the SuperTEST message to find the groups.
     pub test_lock: bool,
 }
@@ -52,6 +55,7 @@ impl SuperReceiver {
             last_time: None,
             quiet_frames: 0,
             test: None,
+            skip_s: 0.0,
             test_lock: true,
         }
     }
@@ -104,6 +108,10 @@ impl SuperReceiver {
                     self.last_time = None;
                     out.push(SuperEvent::Rx(ReceiverEvent::Restarted));
                 }
+                ReceiverEvent::GuardChanged { old, .. } => {
+                    self.skip_s += old.frame_seconds();
+                    out.push(SuperEvent::Rx(ev));
+                }
                 ReceiverEvent::Test { message, time_s } => {
                     self.test = Some((message, time_s));
                     out.push(SuperEvent::Rx(ev));
@@ -135,7 +143,8 @@ impl SuperReceiver {
         // frames, so the group count stays right.
         if let Some(last) = self.last_time {
             let frame_s = self.rx.mode().frame_seconds();
-            let gap = ((f.time_s - last) / frame_s).round() as i64 - 1;
+            let skip = std::mem::take(&mut self.skip_s);
+            let gap = ((f.time_s - last - skip) / frame_s).round() as i64 - 1;
             if (1..=40).contains(&gap) {
                 for _ in 0..gap {
                     out.extend(g.push(None));

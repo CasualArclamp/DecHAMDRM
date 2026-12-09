@@ -490,6 +490,84 @@ fn papr_sweep() {
     }
 }
 
+/// The guard interval changes in the middle of a transmission: the receiver
+/// finds the new timing and the groups continue. `GUARD_TRACE=1` prints the
+/// events with their times.
+#[test]
+fn guard_change() {
+    let trace = std::env::var_os("GUARD_TRACE").is_some();
+    // Mode, interleaver depth, SuperTEST, SNR.
+    for (mode, depth, test, snr) in [
+        (3, 1, false, None),
+        (6, 2, false, None),
+        (3, 2, true, Some(6.0)),
+    ] {
+        let mut rng = Rng::new(7);
+        let layout = Layout::new(Mode::B, Bandwidth::Wide);
+        let dc = hamdrm_core::params::DEFAULT_DC_FREQ;
+        let mut tx = SuperTransmitter::with_depth(layout, mode, "TEST1", dc, 0.2, depth).unwrap();
+        tx.set_test(test);
+        let block = tx.layout().modcod.payload_bytes();
+        let mut audio: Vec<f32> = vec![0.0; SAMPLE_RATE as usize / 2];
+        let mut sent = Vec::new();
+        let mut changes = Vec::new();
+        let guards = [Guard::Eighth, Guard::Quarter, Guard::Sixteenth];
+        for part in 0..4 {
+            for g in 0..4 {
+                // The guard changes after the last group of each part.
+                if let Some(&guard) = guards.get(part).filter(|_| g == 3) {
+                    let m = Mode::B.with_guard(guard).unwrap();
+                    assert!(tx.set_guard(m));
+                }
+                let data = rng.bytes(tx.group_bytes());
+                tx.push_group(&data, &mut audio);
+                sent.extend(data.chunks(block).map(<[u8]>::to_vec));
+            }
+            changes.push(audio.len() as f64 / f64::from(SAMPLE_RATE));
+        }
+        tx.push_tail(&mut audio);
+        audio.extend(std::iter::repeat_n(0.0, 96_000));
+        let audio = impair(audio, snr, 7, None, &mut rng);
+        let mut rx = SuperReceiver::new(&ReceiverConfig::default());
+        let (mut good, mut groups) = (0, 0);
+        let mut followed = 0;
+        for (i, chunk) in audio.chunks(4800).enumerate() {
+            let t = (i + 1) as f64 / 10.0;
+            for ev in rx.push(chunk) {
+                use hamdrm_core::rx::ReceiverEvent as E;
+                match ev {
+                    SuperEvent::Group(g) => {
+                        groups += 1;
+                        let n = g
+                            .blocks
+                            .iter()
+                            .flatten()
+                            .filter(|b| sent.contains(b))
+                            .count();
+                        good += n;
+                        if trace {
+                            eprintln!("{t:6.1} s group: {n} good of {}", g.blocks.len());
+                        }
+                    }
+                    SuperEvent::Rx(E::Fac { .. } | E::FacError | E::Test { .. }) => {}
+                    SuperEvent::Rx(E::GuardChanged { .. }) => followed += 1,
+                    SuperEvent::Rx(e) if trace => eprintln!("{t:6.1} s {e:?}"),
+                    _ => {}
+                }
+            }
+        }
+        eprintln!(
+            "mode {mode} depth {depth} test {test} snr {snr:?}: {good}/{} blocks in {groups} groups; changes at {changes:.1?} s",
+            sent.len()
+        );
+        // The receiver changes at the frame that the FAC names: no block is lost.
+        // In noise the first group is the lead-in.
+        assert_eq!(followed, 3, "mode {mode}");
+        let lead = if snr.is_some() { sent.len() / 16 } else { 0 };
+        assert!(good + lead >= sent.len(), "mode {mode}: {good}");
+    }
+}
+
 /// SuperTEST: a transmission with the message on the middle frequency pilot (or
 /// without it). Returns the good blocks, the blocks sent, and what the receiver
 /// knows about the carrier at the end.

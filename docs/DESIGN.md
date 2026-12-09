@@ -1038,6 +1038,32 @@ Other changes of this date:
   smooth with the Scale2x rule, 16 rows of 200 ms: 3.2 s for all texts (EasyDRF's
   way took up to 17 s and gave lines 23 Hz apart).
 
+### Guard interval change during a transmission (2026-12-09)
+
+- **Without help the receiver is slow.** Measured: after a change of the guard
+  interval it kept the old timing for 7 s, and a new lock took 15 s or more.
+- **So the transmitter announces the change in the FAC** (`Fac::guard_note`). The
+  last two frames of a group and one more frame without data have the frame
+  identities 0, 1, 2 (the countdown) and the code of the new guard interval in
+  the protection bit and the packet id, which a SuperHAMDRM signal does not
+  use. The BPSK FAC of SuperTEST has the frame numbers 13, 14, 15 for this.
+- **The receiver changes at the same frame** (`Receiver::switch_guard`): it keeps
+  the frequency, the clock and the frame timing, and starts a symbol chain for
+  the new guard with the frame position known. Event
+  `ReceiverEvent::GuardChanged`.
+- **The interleaver over groups continues**, because the number of data cells in
+  a frame does not depend on the guard interval.
+- Test `guard_change`: three changes (1/4 to 1/8 to 1/4 to 1/16) in one
+  transmission, with and without interleaver, and with SuperTEST at 6 dB. No
+  block is lost.
+- One good FAC of the first two announcement frames is necessary. Without it,
+  or with only the last one, the receiver starts a new search.
+- `Command::SuperGuard`; the *Guard* slider sends it during a transmission. The
+  change occurs after the group that starts next.
+- **Mode shown from the FAC.** The window shows a new mode when two FACs in a
+  row name it, and not at the end of the group.
+- The bandwidth and the OFDM mode (A, B, E) still cannot change without a break.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.

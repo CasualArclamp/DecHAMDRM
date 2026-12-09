@@ -85,6 +85,9 @@ pub struct Transmitter {
     /// SuperTEST: the BPSK symbols (±1) for the two outer frequency pilots of the
     /// next OFDM symbols; empty: plain pilots.
     test_symbols: std::collections::VecDeque<i8>,
+    /// The next frame says that the guard interval changes to this one, with
+    /// this number of frames still to come after it (`Fac::guard_note`).
+    guard_note: Option<(crate::params::Guard, u8)>,
     /// SuperTEST: the FAC is in BPSK (`crate::testfac`), with this mode and
     /// interleaver depth code.
     test_fac: Option<(u8, u8)>,
@@ -120,6 +123,7 @@ impl Transmitter {
             cells: vec![Cplx::new(0.0, 0.0); n],
             bin_kind: vec![0; n],
             test_symbols: std::collections::VecDeque::new(),
+            guard_note: None,
             test_fac: None,
             test_index: 0,
             test_k: crate::testcarrier::test_carriers(map.mode()),
@@ -138,6 +142,13 @@ impl Transmitter {
     /// depth code (`crate::testfac`); `None`: the HamDRM FAC.
     pub fn set_test_fac(&mut self, mode_depth: Option<(u8, u8)>) {
         self.test_fac = mode_depth;
+    }
+
+    /// The next frame announces a change of the guard interval
+    /// (`Fac::guard_note`): the new guard, and the frames with the old guard
+    /// that still come after that frame (2, 1 or 0).
+    pub fn set_guard_note(&mut self, guard: crate::params::Guard, frames_after: u8) {
+        self.guard_note = Some((guard, frames_after.min(2)));
     }
 
     /// OFDM symbols in a frame.
@@ -258,13 +269,24 @@ impl Transmitter {
     }
 
     fn emit_frame(&mut self, msc_cells: &[Cplx], ext: u8, out: &mut Vec<f32>) {
+        let note = self.guard_note.take();
+        if let Some((_, after)) = note {
+            self.frame = 2 - after;
+        }
+        let (protection, service) = match note {
+            Some((guard, _)) => {
+                let (protection, packet_id) = Fac::guard_code(guard);
+                (protection, Service::Data { packet_id })
+            }
+            None => (self.cfg.msc.protection, self.cfg.service),
+        };
         let fac = Fac {
             frame: self.frame,
             bandwidth: self.cfg.msc.layout.bandwidth,
             interleave: self.cfg.msc.interleave,
             qam: self.cfg.msc.qam,
-            protection: self.cfg.msc.protection,
-            service: self.cfg.service,
+            protection,
+            service,
             label: Fac::label_part(&self.cfg.label, self.frame),
             ext,
         };
@@ -273,14 +295,26 @@ impl Transmitter {
         if let Some((mode, depth)) = self.test_fac {
             let index = self.test_index;
             self.test_index = (index + 1) % crate::testfac::CYCLE;
+            let (index, payload) = match note {
+                // The frames 13, 14, 15: a change of the guard interval.
+                Some((guard, after)) => {
+                    let (protection, packet_id) = Fac::guard_code(guard);
+                    (15 - after, u8::from(protection == 0) << 2 | packet_id)
+                }
+                None if index == 9 => (9, crate::testfac::TestFac::mode_payload(mode, depth)),
+                None => (
+                    index,
+                    self.cfg
+                        .label
+                        .as_bytes()
+                        .get(usize::from(index))
+                        .map_or(0, |c| c & 127),
+                ),
+            };
             fac_cells = crate::testfac::TestFac {
                 index,
                 bandwidth: self.cfg.msc.layout.bandwidth,
-                payload: match self.cfg.label.as_bytes().get(usize::from(index)) {
-                    _ if index == 9 => crate::testfac::TestFac::mode_payload(mode, depth),
-                    Some(c) => c & 127,
-                    None => 0,
-                },
+                payload,
             }
             .encode();
         }
@@ -365,6 +399,8 @@ pub fn super_clip(mode: usize) -> Option<Clip> {
 pub struct SuperTransmitter {
     tx: Transmitter,
     enc: hamdrm_super::GroupEncoder,
+    /// The OFDM mode with the guard interval to change to after the next group.
+    next_guard: Option<crate::params::Mode>,
     /// SuperTEST: the message carrier is on.
     test: bool,
     /// Symbols of the present test message that are not sent yet.
@@ -416,6 +452,7 @@ impl SuperTransmitter {
         Some(Self {
             tx,
             enc,
+            next_guard: None,
             test: false,
             test_left: 0,
         })
@@ -449,9 +486,26 @@ impl SuperTransmitter {
         data[..n].copy_from_slice(&payload[..n]);
         let cells = self.enc.encode(&data);
         let ext = crate::fac::EXT_SUPER | self.enc.layout().mode as u8;
+        let frames = self.enc.layout().frames;
         for (i, frame) in cells.chunks(self.tx.msc_cells()).enumerate() {
             self.test_frame(i);
+            // The last two frames of the group and one frame after it say that
+            // the guard interval changes.
+            if let Some(next) = self.next_guard.filter(|_| i + 2 >= frames) {
+                self.tx.set_guard_note(next.guard(), (frames - i) as u8);
+            }
             self.tx.push_cells(frame, ext, out);
+        }
+        if let Some(next) = self.next_guard.take() {
+            self.tx.set_guard_note(next.guard(), 0);
+            self.tail_frame(out);
+            let mut cfg = self.tx.config().clone();
+            cfg.msc.layout = crate::params::Layout::new(next, cfg.msc.layout.bandwidth);
+            self.tx = Transmitter::new(cfg);
+            // A new SuperTEST message starts with the next frame.
+            self.test_left = 0;
+            let test = self.test;
+            self.set_test(test);
         }
     }
 
@@ -496,6 +550,11 @@ impl SuperTransmitter {
         for _ in 1..self.enc.depth() {
             self.push_group(&[], out);
         }
+        self.tail_frame(out);
+    }
+
+    /// One frame without data (pilots, FAC, random QPSK cells).
+    fn tail_frame(&mut self, out: &mut Vec<f32>) {
         // Random QPSK cells: equal cells would add up to one large peak.
         let mut x: u32 = 0x1234_5678;
         let cells: Vec<Cplx> = (0..self.tx.msc_cells())
@@ -511,6 +570,33 @@ impl SuperTransmitter {
         let ext = crate::fac::EXT_SUPER | self.enc.layout().mode as u8;
         self.test_frame(0);
         self.tx.push_cells(&cells, ext, out);
+    }
+
+    /// Change the guard interval after the next group: `mode` is the OFDM mode
+    /// with the new guard (`Mode::with_guard`; the same numerology).
+    ///
+    /// The last two frames of that group and one more frame without data say
+    /// in the FAC that the guard changes and when (`Fac::guard_note`), so the
+    /// receiver changes at the same frame. The interleaver over groups
+    /// continues. `false` if `mode` has another number of data cells; nothing
+    /// changes then.
+    pub fn set_guard(&mut self, mode: crate::params::Mode) -> bool {
+        let now = self.tx.config().msc.layout;
+        if now.mode.symbol_len() == mode.symbol_len() && now.mode.fft_size() == mode.fft_size() {
+            self.next_guard = None;
+            return true;
+        }
+        let map = crate::cellmap::CellMap::new(crate::params::Layout::new(mode, now.bandwidth));
+        if map.msc_cells_per_frame != self.tx.msc_cells() {
+            return false;
+        }
+        self.next_guard = Some(mode);
+        true
+    }
+
+    /// The OFDM mode (with its guard interval) in use now.
+    pub fn ofdm_mode(&self) -> crate::params::Mode {
+        self.tx.config().msc.layout.mode
     }
 
     /// SuperTEST (`crate::testcarrier`): put the message of mode, interleaver depth

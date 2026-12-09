@@ -78,6 +78,10 @@ follows the group header; a change between a BPSK mode and another mode changes
 the group length (31 and 16 frames), and the receiver then looks for a header of
 the other length where the last group ended.
 
+The sender can also change the guard interval after a group. The FAC of the last
+two frames of the group and of one more frame without data announce it
+(`docs/DESIGN.md`, *Guard interval change during a transmission*).
+
 ## 5. The repeat request
 
 A receiver that is not complete can send one block of kind 2 with the transfer

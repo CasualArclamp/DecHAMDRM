@@ -287,6 +287,31 @@ impl TimeSync {
         self.last_start = None;
     }
 
+    /// Change to `mode` (the same numerology with another guard interval) at a
+    /// symbol limit that the caller knows: the timing continues. The next window
+    /// has the same distance to the end of its guard interval as the last one,
+    /// but it does not start before the middle of the new guard.
+    pub fn switch_guard(&mut self, mode: Mode) {
+        let (old_guard, old_len) = (self.sym_len - self.fft_len, self.sym_len);
+        let (next, acq) = (self.next_start, self.timing_acq);
+        self.configure(mode);
+        self.timing_acq = acq;
+        self.first_timing = false;
+        let new_guard = self.sym_len - self.fft_len;
+        if let Some(next) = next {
+            // `next` is the window of the next symbol with the old guard; that
+            // symbol starts `early` samples before the end of its guard.
+            let start = next - old_guard as Real;
+            let keep = (new_guard / 2) as Real;
+            let early = if new_guard < old_guard { keep } else { 0.0 };
+            let _ = old_len;
+            self.next_start = Some(start + new_guard as Real - early.min(keep));
+            self.last_start = self
+                .next_start
+                .map(|s| s.round() as i64 - self.sym_len as i64);
+        }
+    }
+
     /// Restart everything including robustness-mode detection.
     pub fn restart(&mut self, mode: Mode) {
         self.mode_acq = true;

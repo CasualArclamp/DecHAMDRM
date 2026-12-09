@@ -262,6 +262,13 @@ pub enum ReceiverEvent {
         message: crate::testcarrier::TestMessage,
         time_s: Real,
     },
+    /// The guard interval of the signal changed at a frame that the FAC named
+    /// (`Fac::guard_note`); the receiver changed with it and has the lock still.
+    /// One frame with the old guard (it has no data) is not given out.
+    GuardChanged {
+        old: Mode,
+        new: Mode,
+    },
     /// Synchronisation was lost; acquisition restarted.
     Restarted,
     /// The symbol timing jumped; timing and frame sync are re-acquired, keeping the
@@ -363,6 +370,9 @@ pub struct Receiver {
     state: RxState,
     symbols_without_fac: usize,
     bad_facs: usize,
+    /// A change of the guard interval that the FAC announced: the new mode, and
+    /// the frames that still end with the old guard.
+    guard_switch: Option<(Mode, u8)>,
     good_facs: usize,
     delayed_cnt: usize,
     delayed_done: bool,
@@ -418,6 +428,7 @@ impl Receiver {
             state: RxState::Acquisition,
             symbols_without_fac: 0,
             bad_facs: 0,
+            guard_switch: None,
             good_facs: 0,
             delayed_cnt: DELAYED_TRACKING_FACS,
             delayed_done: false,
@@ -491,6 +502,7 @@ impl Receiver {
 
     /// Restart acquisition from scratch (e.g. after retuning).
     pub fn restart(&mut self) {
+        self.guard_switch = None;
         self.set_sro(self.sro_good);
         self.acq = Some(FreqAcquisition::new(self.cfg.dc_search));
         self.acq_power = None;
@@ -735,9 +747,23 @@ impl Receiver {
             let time_s = (win.start + self.bb_to_input) as Real / Real::from(SAMPLE_RATE);
             self.events.push(ReceiverEvent::Test { message, time_s });
         }
+        let frame_last = out.frame_last;
         if let Some(fe) = out.frame_end {
             let time_s = (win.start + self.bb_to_input) as Real / Real::from(SAMPLE_RATE);
             self.on_frame_end(fe, time_s);
+        }
+        // A change of the guard interval that the FAC announced: after the last
+        // symbol of the last frame with the old guard.
+        if frame_last
+            && self.acq.is_none()
+            && let Some((mode, frames)) = self.guard_switch.as_mut()
+        {
+            *frames -= 1;
+            if *frames == 0 {
+                let mode = *mode;
+                self.switch_guard(mode);
+                return;
+            }
         }
         if self.state == RxState::Acquisition && self.acq.is_none() {
             self.symbols_without_fac += 1;
@@ -783,6 +809,24 @@ impl Receiver {
         }
         match fac {
             Some(f) => {
+                // SuperHAMDRM: the guard interval changes soon.
+                if let Some((guard, after)) = f.guard_note()
+                    && let Some(mode) = self.mode.with_guard(guard)
+                    && mode.symbol_len() != self.mode.symbol_len()
+                    && self.guard_switch.is_none()
+                    && self.state == RxState::Locked
+                {
+                    if after >= 1 {
+                        // This FAC comes out less than one frame after its
+                        // frame: `after` frames still end with the old guard.
+                        self.guard_switch = Some((mode, after));
+                    } else {
+                        // Too late for a change at the frame: search again.
+                        self.restart();
+                        self.events.push(ReceiverEvent::Restarted);
+                        return;
+                    }
+                }
                 self.status.fac_ok += 1;
                 self.on_good_fac();
                 let label = match test_label {
@@ -978,9 +1022,31 @@ impl Receiver {
         }
     }
 
+    /// The signal continues with another guard interval from the next symbol on:
+    /// keep the lock (frequency, clock, frame timing) and start a chain for it.
+    fn switch_guard(&mut self, mode: Mode) {
+        self.guard_switch = None;
+        let old = self.mode;
+        let bw = self
+            .chain
+            .as_ref()
+            .map_or(Bandwidth::Wide, SymbolChain::bandwidth);
+        self.mode = mode;
+        self.timesync.switch_guard(mode);
+        let mut chain = SymbolChain::new(Layout::new(mode, bw), &self.cfg);
+        chain.set_msc_mapping(self.msc.as_ref().map(|m| m.config().qam.mapping()));
+        chain.start_aligned();
+        self.chain = Some(chain);
+        self.cp = TimingHealth::default();
+        self.msc_gap = true;
+        self.events
+            .push(ReceiverEvent::GuardChanged { old, new: mode });
+    }
+
     /// Re-acquire symbol timing and frame sync after a timing jump, keeping the
     /// frequency, mode, sample-rate correction and MSC configuration.
     fn resync(&mut self) {
+        self.guard_switch = None;
         self.set_sro(self.sro_good);
         self.timesync.configure(self.mode);
         self.chain = None;

@@ -197,6 +197,14 @@ impl SymbolChain {
         self.frame.set_freq_time_constant(1.0);
     }
 
+    /// Start as a chain that has the lock already: the next symbol is symbol 0 of
+    /// a frame (after a change of the guard interval at a known frame).
+    pub fn start_aligned(&mut self) {
+        self.frame.start_aligned();
+        self.enter_tracking();
+        self.enter_timing_tracking();
+    }
+
     /// Called after a coarse SRO correction: restart both SRO estimators.
     pub fn reset_sro_estimate(&mut self) {
         self.frame.reset_sro_estimate();
@@ -414,18 +422,29 @@ impl SymbolChain {
             crate::testfac::TestFac::decode(&self.fac_cells).map(|t| {
                 self.test_fac.push(&t);
                 test_label = Some(self.test_fac.label());
+                // The frames 13 to 15 announce a change of the guard interval, as
+                // the frame identity, protection bit and packet id of the HamDRM
+                // FAC do (`Fac::guard_note`).
+                let (frame, protection, packet_id) = if t.index >= 13 {
+                    (t.index - 13, u8::from(t.payload & 4 == 0), t.payload & 3)
+                } else {
+                    (t.index % 3, 1, 0)
+                };
+                // The mode: from the FAC of frame 9, or from the pilot message.
+                let mode = self
+                    .test_fac
+                    .mode
+                    .map(|m| m.0)
+                    .or(self.test.state().map(|s| s.message.mode));
                 Fac {
-                    frame: t.index % 3,
+                    frame,
                     bandwidth: t.bandwidth,
                     interleave: crate::params::Interleave::Short,
                     qam: crate::params::Qam::Qam4,
-                    protection: 0,
-                    service: crate::fac::Service::Data { packet_id: 0 },
+                    protection,
+                    service: crate::fac::Service::Data { packet_id },
                     label: [0; 3],
-                    ext: self
-                        .test_fac
-                        .mode
-                        .map_or(0, |(m, _)| crate::fac::EXT_SUPER | m),
+                    ext: mode.map_or(0, |m| crate::fac::EXT_SUPER | (m & 0x1F)),
                 }
             })
         } else {

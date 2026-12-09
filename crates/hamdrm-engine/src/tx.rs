@@ -128,6 +128,8 @@ enum Kind {
         tail_sent: bool,
         /// A mode to change to before the next group.
         new_mode: Option<usize>,
+        /// A guard interval to change to after the next group.
+        new_guard: Option<hamdrm_core::params::Guard>,
     },
     Tune {
         phase: [f64; 3],
@@ -282,6 +284,7 @@ impl TxJob {
                 queue: sources.into_iter().filter(|q| q.1 > 0).collect(),
                 tail_sent: false,
                 new_mode: None,
+                new_guard: None,
             },
             total,
         ))
@@ -293,6 +296,18 @@ impl TxJob {
         match &mut self.kind {
             Kind::Super { new_mode, .. } if mode < hamdrm_super::LADDER.len() => {
                 *new_mode = Some(mode);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// SuperHAMDRM: change to this guard interval after the next group. `false`
+    /// if this is not a SuperHAMDRM transmission.
+    pub fn set_super_guard(&mut self, guard: hamdrm_core::params::Guard) -> bool {
+        match &mut self.kind {
+            Kind::Super { new_guard, .. } => {
+                *new_guard = Some(guard);
                 true
             }
             _ => false,
@@ -420,6 +435,7 @@ impl TxJob {
                 queue,
                 tail_sent,
                 new_mode,
+                new_guard,
             } => {
                 if let Some(mode) = new_mode.take().filter(|_| !queue.is_empty()) {
                     let old = tx.group_bytes();
@@ -429,14 +445,13 @@ impl TxJob {
                         for q in queue.iter_mut() {
                             q.1 = (q.1 * old).div_ceil(new);
                         }
-                        let groups = queue.iter().map(|q| q.1).sum::<usize>() + tx.depth() - 1;
-                        let frame = tx.transmitter().config().msc.layout.mode.frame_samples();
-                        self.total = self.produced
-                            + self.buf.len()
-                            + groups * tx.layout().frames * frame
-                            + frame
-                            + SILENCE;
                     }
+                }
+                // The guard changes after the group that goes out now.
+                if let Some(guard) = new_guard.take().filter(|_| !queue.is_empty())
+                    && let Some(mode) = tx.ofdm_mode().with_guard(guard)
+                {
+                    tx.set_guard(mode);
                 }
                 if let Some((source, left)) = queue.front_mut() {
                     let block = tx.layout().modcod.payload_bytes();
@@ -453,6 +468,15 @@ impl TxJob {
                     tx.push_tail(&mut self.buf);
                     *tail_sent = true;
                 }
+                // The time that is left, with the mode and the guard of now.
+                let frame = tx.ofdm_mode().frame_samples();
+                let rest = if *tail_sent {
+                    0
+                } else {
+                    let groups = queue.iter().map(|q| q.1).sum::<usize>() + tx.depth() - 1;
+                    groups * tx.layout().frames * frame + frame
+                };
+                self.total = self.produced + self.buf.len() + rest + SILENCE;
             }
             Kind::Voice {
                 tx,
@@ -596,10 +620,17 @@ mod tests {
         // The mode changes two times in the file: to a faster mode, then to a
         // BPSK mode (its groups have another length).
         let changes = [(400_000, 9), (1_000_000, 0)];
+        // And the guard interval changes two times.
+        let guards = [(200_000, Guard::Quarter), (1_600_000, Guard::Sixteenth)];
         while !j.finished() {
             for (at, mode) in changes {
                 if (audio.len()..audio.len() + 4800).contains(&at) {
                     assert!(j.set_super_mode(mode));
+                }
+            }
+            for (at, guard) in guards {
+                if (audio.len()..audio.len() + 4800).contains(&at) {
+                    assert!(j.set_super_guard(guard));
                 }
             }
             let b = j.next_block(4800);
@@ -657,7 +688,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rx.receiver().mode().guard(), Guard::Eighth);
+        assert_eq!(rx.receiver().mode().guard(), Guard::Sixteenth);
         assert_eq!(got, Some(file));
         assert_eq!(modes, [6, 9, 0]);
     }

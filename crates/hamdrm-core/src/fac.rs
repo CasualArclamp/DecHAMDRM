@@ -17,7 +17,7 @@
 //! | 32–39 | DecHAMDRM extension byte (0 for legacy); EasyDRF and QSSTV never write these bits and ignore them (only the CRC covers them) |
 //! | 40–47 | CRC-8 over bits 0–39 |
 
-use crate::params::{Bandwidth, Interleave, Layout, Mode, MscConfig, Qam};
+use crate::params::{Bandwidth, Guard, Interleave, Layout, Mode, MscConfig, Qam};
 use crate::tables::FAC_BITS;
 use decdrm_core::bits::{BitReader, BitWriter};
 use decdrm_core::fec::crc::Crc;
@@ -113,6 +113,31 @@ impl Fac {
             },
             interleave: self.interleave,
         }
+    }
+
+    /// SuperHAMDRM: this frame says that the guard interval changes. Returns the
+    /// new guard interval and the number of frames that still come with the old
+    /// one after this frame (2, 1, 0).
+    ///
+    /// The three frames before a change have the frame identities 0, 1, 2, and
+    /// the code of the new guard in the protection bit (inverted) and the packet
+    /// id, which a SuperHAMDRM signal does not use: code = 1 + index in
+    /// [`Guard::ALL`]; 0 (protection 1, packet id 0) = no change.
+    pub fn guard_note(&self) -> Option<(Guard, u8)> {
+        super_mode(self.ext)?;
+        let Service::Data { packet_id } = self.service else {
+            return None;
+        };
+        let code = usize::from(self.protection == 0) << 2 | usize::from(packet_id & 3);
+        let guard = *Guard::ALL.get(code.checked_sub(1)?)?;
+        Some((guard, 2 - self.frame.min(2)))
+    }
+
+    /// The protection bit and the packet id that say "the guard changes to
+    /// `guard`" ([`Self::guard_note`]).
+    pub fn guard_code(guard: Guard) -> (u8, u8) {
+        let code = 1 + Guard::ALL.iter().position(|&g| g == guard).unwrap_or(0) as u8;
+        (u8::from(code & 4 == 0), code & 3)
     }
 
     /// Label characters `3·frame .. 3·frame+3` of `label`.

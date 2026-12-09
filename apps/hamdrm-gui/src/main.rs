@@ -723,7 +723,12 @@ impl App {
                  callsign. 1/16 needs about 0 dB for the lock, 1/32 about 6 dB.",
             );
         });
-        self.prefs.super_guard = guards[i].guard();
+        let guard = guards[i].guard();
+        // A transmission in progress changes after its next group.
+        if guard != self.prefs.super_guard && self.view.tx.is_some() {
+            self.engine.send(Command::SuperGuard(guard));
+        }
+        self.prefs.super_guard = guard;
         ui.end_row();
         ui.label("Extra").on_hover_text(
             "Repair blocks sent after the file, in percent of the file. A receiver \

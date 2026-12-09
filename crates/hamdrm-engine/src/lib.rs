@@ -132,6 +132,10 @@ pub enum Command {
     /// The level of the transmit sound, dB (0 or less). It applies at once, also
     /// to a transmission in progress.
     TxLevel(f64),
+    /// SuperHAMDRM: the transmission in progress changes to this guard interval
+    /// after the next group. The FAC announces the change, so a receiver follows
+    /// without a new search.
+    SuperGuard(Guard),
     /// Drop the lock of the receivers and search for a signal again (for a lock on
     /// a wrong frequency or a wrong mode). A file in reception stays.
     ResetRx,
@@ -432,6 +436,8 @@ struct Worker {
     /// The SuperHAMDRM view comes from a FAC or a SuperTEST message only: no
     /// group decoded yet.
     sup_early: bool,
+    /// The mode that the last FAC or SuperTEST message named.
+    sup_named: Option<usize>,
     sup_id: u8,
     /// The last "signal at" line of the log: frequency and time.
     last_signal: Option<(f64, Instant)>,
@@ -489,6 +495,7 @@ impl Worker {
             sup_sent: None,
             sup_request_at: None,
             sup_early: false,
+            sup_named: None,
             // A start value that differs from run to run.
             sup_id: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -813,6 +820,11 @@ impl Worker {
                 }
             }
             Command::ToFile(path) => self.to_file = Some(path),
+            Command::SuperGuard(guard) => {
+                if self.job.as_mut().is_some_and(|j| j.set_super_guard(guard)) {
+                    self.log(format!("guard change to {guard:?} after the next group"));
+                }
+            }
             Command::ResetRx => {
                 self.rx.restart();
                 self.sup = SuperReceiver::new(&self.opts.rx);
@@ -1342,6 +1354,28 @@ impl Worker {
                 )),
                 _ => None,
             };
+            // A mode change: the FAC of the first frame of the new mode says it;
+            // do not wait for the end of the group.
+            if let Some((mode, _)) = named
+                && mode < LADDER.len()
+                && self.super_active()
+                && let Some(v) = self.sup_view.as_mut()
+                && v.mode != mode
+            {
+                // One FAC in 256 with errors passes its CRC: the same mode two
+                // times.
+                if self.sup_named == Some(mode) {
+                    v.mode = mode;
+                    let ofdm = v.ofdm;
+                    self.log(format!(
+                        "receiving Super {mode} ({}), mode {ofdm}",
+                        LADDER[mode]
+                    ));
+                }
+            }
+            if let Some((mode, _)) = named {
+                self.sup_named = Some(mode);
+            }
             if let Some((mode, depth)) = named
                 && mode < LADDER.len()
                 && !self.super_active()
