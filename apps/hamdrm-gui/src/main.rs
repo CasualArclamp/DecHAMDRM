@@ -71,6 +71,8 @@ struct App {
     wf_seen: u64,
     wf_floor: f64,
     wf_span: f64,
+    /// Queue files: the size, and the size after compression for SuperHAMDRM.
+    packed: std::collections::HashMap<PathBuf, (u64, usize)>,
     palette: Vec<Color32>,
     fading_tex: Option<TextureHandle>,
     centre_tab: CentreTab,
@@ -1111,8 +1113,22 @@ impl App {
             let size = std::fs::metadata(q).map(|m| m.len()).unwrap_or(0);
             let text = if sup_on {
                 let name = file_label(q);
-                match hamdrm_engine::super_estimate(&s, &sup, size as usize, name.len()) {
-                    Some((k, secs)) => format!("{name}  {size} B  {k} parts  ~{secs:.0} s"),
+                // The size after compression: found one time for each file.
+                let packed = match self.packed.get(q) {
+                    Some(&(of, p)) if of == size => p,
+                    _ => {
+                        let p = hamdrm_engine::super_packed_size(q).unwrap_or(size as usize);
+                        self.packed.insert(q.clone(), (size, p));
+                        p
+                    }
+                };
+                let bytes = if packed < size as usize {
+                    format!("{size} B as {packed} B")
+                } else {
+                    format!("{size} B")
+                };
+                match hamdrm_engine::super_estimate(&s, &sup, packed, name.len()) {
+                    Some((k, secs)) => format!("{name}  {bytes}  {k} parts  ~{secs:.0} s"),
                     None => format!("{name}  {size} B"),
                 }
             } else {
@@ -2282,6 +2298,7 @@ fn main() -> eframe::Result {
                 wf_seen: 0,
                 wf_floor: -1000.0,
                 wf_span: 3500.0,
+                packed: Default::default(),
                 palette: palette(),
                 fading_tex: None,
                 centre_tab: if start_channel {

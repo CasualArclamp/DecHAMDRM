@@ -39,6 +39,30 @@ Blocks of a transfer that is complete are ignored.
 | L - n - 5 | The file. |
 | 4 | CRC-32 (IEEE 802.3, as in zip) over all bytes before. |
 
+### 2.1 Compressed object
+
+The sender compresses the file with LZMA2 and with PPMd (variant I, model orders
+3, 4, 6, 8 and 16) and keeps the smallest result. If the object is then shorter,
+it has this form. A file that does not get smaller (JPEG, JPEG 2000, ZIP) stays
+in the plain form, so a picture can still show while it arrives. Files above
+2 MiB stay plain.
+
+| Bytes | Field |
+|---|---|
+| 1 | 0 (a plain object with a file name never starts with 0). |
+| 1 | 0xC5. |
+| 1 | Method: 1 = LZMA2, 2 = PPMd variant I. |
+| 2 | LZMA2: log2 of the dictionary size, then 0. PPMd: the model order, then log2 of the model memory. Sizes from 2^12 to 2^26. |
+| 4 | Length of the file, big endian. |
+| 1 | Length n of the file name. |
+| n | File name, UTF-8. |
+| … | The compressed bytes: a raw LZMA2 stream, or a PPMd stream without end mark (restore method: restart). |
+| 4 | CRC-32 over all bytes before. |
+
+A receiver that cannot expand the bytes reads the object as a plain one. The code
+is `crates/hamdrm-data/src/compress.rs`, from DecDSSS. A receiver of version
+0.3.0 or older shows a compressed object as a file without a name.
+
 ## 3. The fountain code
 
 The object is K = ceil(L / T) source symbols of T bytes; zeros fill the last one. K

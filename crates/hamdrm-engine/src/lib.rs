@@ -941,6 +941,13 @@ impl Worker {
                 self.log(format!("{name} is too large"));
                 continue;
             };
+            if let (Some(m), len) = sender.packed() {
+                self.log(format!(
+                    "{name}: {} bytes go as {len} bytes ({})",
+                    file.data.len(),
+                    m.label()
+                ));
+            }
             let k = sender.symbols();
             let symbols = k + (k * sup.extra_pct as usize).div_ceil(100);
             let groups = sup.groups_for(s, symbols.div_ceil(sender.per_block(block_bytes)));
@@ -2086,6 +2093,18 @@ pub fn super_estimate(
     let blocks = symbols.div_ceil(superfile::symbols_per_block(len, block).max(1));
     let secs = (sup.groups_for(s, blocks) + sup.depth - 1) as f64 * sup.group_seconds(s)?;
     Some((k, secs + s.msc.layout.mode.frame_seconds()))
+}
+
+/// The bytes of file `path` that a SuperHAMDRM transmission carries, for
+/// [`super_estimate`]: fewer than the file has if it gets smaller with LZMA2 or
+/// PPMd. This compresses the file: keep the result.
+pub fn super_packed_size(path: &std::path::Path) -> Option<usize> {
+    let data = std::fs::read(path).ok()?;
+    let plain = data.len();
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let extra = name.len().min(255) + 5;
+    let len = SuperFile { name, data }.to_object().len();
+    Some(len.saturating_sub(extra).min(plain))
 }
 
 /// Rough air time of a file of `size` bytes (lead-in, header, RS overhead included).

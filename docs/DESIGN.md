@@ -1184,6 +1184,21 @@ SuperHAMDRM and SuperTEST only: a HamDRM FAC cannot say it.
 - The transmit band-pass filter follows the layout.
 - Not tested: a real AM path, the diversity receiver, and fading channels.
 
+### Compression of SuperHAMDRM files (2026-12-09)
+
+- The file layer of SuperHAMDRM compresses a file before the fountain code:
+  LZMA2 and PPMd (variant I, five model orders), and it keeps the smallest
+  result. The module is `hamdrm-data/src/compress.rs`, from DecDSSS.
+- A file that does not get smaller goes plain. The format is in
+  `docs/spec/superfile.md`, section 2.1.
+- The first 60 000 bytes of this document go as 17 838 bytes (PPMd): 199 s in
+  place of about 600 s in mode 3. The received file was equal.
+- The window shows the two sizes in the queue. The engine log names the method.
+- HamDRM transmissions do not change: EasyPal and EasyDRF must read them.
+- A receiver of version 0.3.0 or older cannot read a compressed file.
+- A picture that gets smaller is compressed too (a test JPEG of 6680 bytes went
+  as 4684 bytes).
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.
