@@ -1,6 +1,6 @@
 //! Settings kept between runs: `%APPDATA%\DecHAMDRM\prefs.txt` (key=value lines).
 
-use hamdrm_engine::{Bandwidth, Mode, PttConfig, Qam, VoiceKind};
+use hamdrm_engine::{Bandwidth, Guard, LADDER, Mode, PttConfig, Qam, VoiceKind};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -29,7 +29,22 @@ pub struct Prefs {
     pub voice: VoiceKind,
     pub jp2_quality: u32,
     pub jp2_side: u32,
+    /// Send in a SuperHAMDRM mode.
+    pub super_on: bool,
+    /// Index in the SuperHAMDRM ladder.
+    pub super_mode: usize,
+    pub super_guard: Guard,
+    /// Repair blocks with a file, percent.
+    pub super_extra: u32,
 }
+
+const GUARDS: [(Guard, &str); 5] = [
+    (Guard::Standard, "std"),
+    (Guard::Quarter, "1/4"),
+    (Guard::Eighth, "1/8"),
+    (Guard::Sixteenth, "1/16"),
+    (Guard::ThirtySecond, "1/32"),
+];
 
 impl Default for Prefs {
     fn default() -> Self {
@@ -57,6 +72,10 @@ impl Default for Prefs {
             voice: VoiceKind::Neural,
             jp2_quality: 40,
             jp2_side: 480,
+            super_on: false,
+            super_mode: 3,
+            super_guard: Guard::Standard,
+            super_extra: 20,
         }
     }
 }
@@ -128,6 +147,15 @@ impl Prefs {
         };
         p.jp2_quality = num("jp2_quality").map_or(40, |v| v as u32).clamp(1, 100);
         p.jp2_side = num("jp2_side").map_or(480, |v| v as u32).clamp(96, 1280);
+        p.super_on = get("super_on") == Some("1");
+        p.super_mode = num("super_mode")
+            .map_or(3, |v| v as usize)
+            .min(LADDER.len() - 1);
+        p.super_guard = GUARDS
+            .iter()
+            .find(|g| Some(g.1) == get("super_guard"))
+            .map_or(Guard::Standard, |g| g.0);
+        p.super_extra = num("super_extra").map_or(20, |v| v as u32).min(200);
         p.ptt = PttConfig::from_lookup(|k| map.get(k).map(String::as_str));
         p
     }
@@ -182,6 +210,17 @@ impl Prefs {
         );
         kv("jp2_quality", self.jp2_quality.to_string());
         kv("jp2_side", self.jp2_side.to_string());
+        kv("super_on", u8::from(self.super_on).to_string());
+        kv("super_mode", self.super_mode.to_string());
+        kv(
+            "super_guard",
+            GUARDS
+                .iter()
+                .find(|g| g.0 == self.super_guard)
+                .map_or("std", |g| g.1)
+                .into(),
+        );
+        kv("super_extra", self.super_extra.to_string());
         for (k, v) in self.ptt.to_pairs() {
             kv(k, v);
         }

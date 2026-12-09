@@ -141,6 +141,15 @@ pub const LADDER: [Modcod; 12] = {
     ]
 };
 
+/// The SNR from which each mode of [`LADDER`] works through the whole modem, dB:
+/// white noise, mode B at 2.5 kHz, SNR in 2.5 kHz (`docs/DESIGN.md`, *The ladder and
+/// the groups*). Mode 5 was not measured: its figure is the threshold of the code
+/// plus the 1.7 dB of the pilots and the guard interval. On a fading HF channel the
+/// modes need 3 to 5 dB more (*Fading tests*).
+pub const THRESHOLD_DB: [f64; 12] = [
+    -2.5, -1.5, 0.5, 2.0, 4.5, 5.0, 7.0, 9.5, 11.5, 14.0, 17.0, 18.5,
+];
+
 impl std::fmt::Display for Modcod {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}/{}", self.constellation, self.rate.0, self.rate.1)

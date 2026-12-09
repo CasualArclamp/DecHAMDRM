@@ -407,8 +407,8 @@ This replaces the plan in *Better-FEC modes* above.
    code*). The request has a format, but no program sends it yet (step 10).
 8. [ ] Narrow and wide layouts.
 9. [ ] The diversity receiver takes the new modes.
-10. [ ] Window (mockups first), command line, interop check that EasyDRF ignores the
-    new modes.
+10. [~] Window: done (see *The window*). Open: command line, interop check that
+    EasyDRF ignores the new modes.
 
 ### The codec (step 1)
 
@@ -757,6 +757,34 @@ scalar correction from the true cells changes no result.
 
 The test code is not in the repository. `fading_sweep` now takes the channel name
 `awgn`, for the first-pass figures.
+
+### The window (step 10)
+
+Rory chose from 5 mockups (2026-12-09): the HamDRM / SuperHAMDRM switch on the
+transmit card, with the whole ladder below it, and a slider for the guard interval
+that shows the fraction as DVB-T does.
+
+- **Transmit card.** The switch keeps callsign, mode (A, B, E) and bandwidth, and
+  changes the rest. SuperHAMDRM shows: the guard slider (the guards of the
+  numerology from the shortest, as Tg/Tu with the length in ms), the share of
+  repair blocks (0 to 100 %), and the ladder. Each ladder row has the mode, the SNR
+  it works from (`hamdrm_super::THRESHOLD_DB`) and the speed. A line shows the SNR
+  that the receiver measures now; the modes above the line are green.
+- **Send more.** After a file, a number of blocks and a button send new repair
+  blocks of it. A request from a receiver sets the number.
+- **Receive.** The engine runs a `SuperReceiver` next to the HamDRM receiver on the
+  same audio. While groups come, the receiver card shows the SuperHAMDRM receiver:
+  mode, guard, the threshold of the mode, and an LDPC + BCH stage. *Receiving*
+  shows the newest blocks (good or lost), the file progress and the button "Ask
+  for N more blocks", which sends a request in the mode and guard of the file.
+- **Engine.** `Command::SendSuperFiles`, `SendSuperMore`, `SendSuperRequest`;
+  `View::superrx` and `View::super_sent`; `TxJob::super_groups`.
+
+Checked: an engine test sends a file through the job and the receiver (mode 6,
+guard 1/8). The window received a recording of that signal with noise at 7.6 dB
+unattended (`--super 6` shows the card in such a run) and saved the same file.
+Not checked: the send path through a sound card, the two repeat buttons on the
+air, and a diversity (I/Q) input, which has no SuperHAMDRM receiver yet (step 9).
 
 ## Open items
 

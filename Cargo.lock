@@ -1441,6 +1441,7 @@ dependencies = [
  "hamdrm-core",
  "hamdrm-data",
  "hamdrm-neural",
+ "hamdrm-super",
  "hamdrm-voice",
  "hound",
  "rustfft",

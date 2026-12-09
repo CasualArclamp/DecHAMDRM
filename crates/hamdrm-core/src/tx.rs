@@ -203,6 +203,18 @@ pub struct SuperTransmitter {
 impl SuperTransmitter {
     /// `mode` is the index in `hamdrm_super::LADDER`. `None` for an unknown mode.
     pub fn new(layout: crate::params::Layout, mode: usize, label: &str) -> Option<Self> {
+        let d = TxConfig::new(MscConfig::default_picture(), label);
+        Self::with_level(layout, mode, label, d.dc_freq, d.rms)
+    }
+
+    /// As [`Self::new`], with the audio frequency of carrier 0 and the RMS level.
+    pub fn with_level(
+        layout: crate::params::Layout,
+        mode: usize,
+        label: &str,
+        dc_freq: Real,
+        rms: Real,
+    ) -> Option<Self> {
         // What the FAC says to legacy receivers: 4-QAM data, short interleaver.
         let msc = MscConfig {
             layout,
@@ -210,7 +222,10 @@ impl SuperTransmitter {
             protection: 1,
             interleave: crate::params::Interleave::Short,
         };
-        let tx = Transmitter::new(TxConfig::new(msc, label));
+        let mut cfg = TxConfig::new(msc, label);
+        cfg.dc_freq = dc_freq;
+        cfg.rms = rms;
+        let tx = Transmitter::new(cfg);
         let enc = hamdrm_super::GroupEncoder::new(mode, tx.msc_cells())?;
         Some(Self { tx, enc })
     }

@@ -2,14 +2,17 @@
 
 use decdsss_audio::InputStream;
 use hamdrm_core::fac::Service;
-use hamdrm_core::params::{Bandwidth, DEFAULT_DC_FREQ, Layout, Mode, MscConfig, SAMPLE_RATE};
-use hamdrm_core::tx::{Transmitter, TxConfig};
+use hamdrm_core::params::{
+    Bandwidth, DEFAULT_DC_FREQ, Guard, Layout, Mode, MscConfig, SAMPLE_RATE,
+};
+use hamdrm_core::tx::{SuperTransmitter, Transmitter, TxConfig};
 use hamdrm_core::wftext;
 use hamdrm_data::bsr::{BSR_NAME, BsrRequest, repair_copies};
 use hamdrm_data::mot::{MotEncoder, MotObject, segment_size};
 use hamdrm_data::packet::PacketEncoder;
 use hamdrm_data::send::{OutFile, SendConfig, frames, object_for};
 use hamdrm_voice::{SAMPLES_PER_FRAME, VoiceCodec};
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 /// How to transmit.
@@ -38,6 +41,65 @@ impl Default for TxSettings {
     }
 }
 
+/// The choices of a SuperHAMDRM transmission. The numerology (A, B, E), the
+/// bandwidth, the callsign and the level come from [`TxSettings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuperSettings {
+    /// Index in `hamdrm_super::LADDER`.
+    pub mode: usize,
+    pub guard: Guard,
+    /// Repair blocks sent with a file, in percent of the file.
+    pub extra_pct: u32,
+}
+
+impl Default for SuperSettings {
+    fn default() -> Self {
+        Self {
+            mode: 3,
+            guard: Guard::Standard,
+            extra_pct: 20,
+        }
+    }
+}
+
+impl SuperSettings {
+    /// The OFDM layout: the numerology of `s` with this guard interval (the standard
+    /// one where the numerology does not have it).
+    pub fn layout(&self, s: &TxSettings) -> Layout {
+        let m = s.msc.layout.mode;
+        Layout::new(
+            m.with_guard(self.guard)
+                .unwrap_or(m.with_guard(Guard::Standard).unwrap_or(m)),
+            s.msc.layout.bandwidth,
+        )
+    }
+
+    /// Payload bytes of one block, and blocks in a group.
+    pub fn block(&self, s: &TxSettings) -> Option<(usize, usize)> {
+        let n_mux = hamdrm_core::cellmap::CellMap::new(self.layout(s)).msc_cells_per_frame;
+        let l = hamdrm_super::GroupLayout::new(self.mode, n_mux)?;
+        Some((l.modcod.payload_bytes(), l.blocks))
+    }
+
+    /// Seconds of one group.
+    pub fn group_seconds(&self, s: &TxSettings) -> Option<f64> {
+        let layout = self.layout(s);
+        let n_mux = hamdrm_core::cellmap::CellMap::new(layout).msc_cells_per_frame;
+        let l = hamdrm_super::GroupLayout::new(self.mode, n_mux)?;
+        Some(l.frames as f64 * layout.mode.frame_seconds())
+    }
+
+    /// Groups for `blocks` blocks: a lead-in group first (the receiver locks in it;
+    /// it carries blocks too, which a receiver that is already locked gets).
+    pub fn groups_for(&self, s: &TxSettings, blocks: usize) -> usize {
+        let per = self.block(s).map_or(1, |b| b.1);
+        blocks.div_ceil(per) + 1
+    }
+}
+
+/// Where the blocks of a SuperHAMDRM transmission come from.
+pub(crate) type BlockSource = Box<dyn FnMut() -> Vec<u8> + Send>;
+
 const SILENCE: usize = 9600; // 200 ms before and after
 
 enum Kind {
@@ -48,6 +110,12 @@ enum Kind {
         flush: usize,
     },
     Audio(Vec<f32>),
+    /// SuperHAMDRM groups: for each source, the groups still to send.
+    Super {
+        tx: Box<SuperTransmitter>,
+        queue: VecDeque<(BlockSource, usize)>,
+        tail_sent: bool,
+    },
     Tune {
         phase: [f64; 3],
         freqs: [f64; 3],
@@ -177,6 +245,28 @@ impl TxJob {
         Self::of_frames(s, tx, fr)
     }
 
+    /// SuperHAMDRM: for each block source, a number of groups. `None` for a mode
+    /// that this layout cannot carry.
+    pub fn super_groups(
+        sources: Vec<(BlockSource, usize)>,
+        s: &TxSettings,
+        sup: &SuperSettings,
+    ) -> Option<Self> {
+        let layout = sup.layout(s);
+        let tx = SuperTransmitter::with_level(layout, sup.mode, &s.call, s.dc_freq, s.rms)?;
+        let groups: usize = sources.iter().map(|q| q.1).sum();
+        let group = tx.layout().frames * layout.mode.frame_samples();
+        let total = groups * group + layout.mode.frame_samples();
+        Some(Self::new(
+            Kind::Super {
+                tx: Box::new(tx),
+                queue: sources.into_iter().filter(|q| q.1 > 0).collect(),
+                tail_sent: false,
+            },
+            total,
+        ))
+    }
+
     pub fn waterfall(text: &str, s: &TxSettings) -> Self {
         let a = wftext::render(text, s.dc_freq, s.rms);
         let n = a.len();
@@ -264,6 +354,9 @@ impl TxJob {
                 ..
             } => *next >= frames.len() + flush,
             Kind::Audio(a) => a.is_empty(),
+            Kind::Super {
+                queue, tail_sent, ..
+            } => queue.is_empty() && *tail_sent,
             Kind::Tune { .. } => false,
             Kind::Voice { stopping, .. } => *stopping == Some(0),
         }
@@ -289,6 +382,26 @@ impl TxJob {
             }
             Kind::Audio(a) => {
                 self.buf = std::mem::take(a);
+            }
+            Kind::Super {
+                tx,
+                queue,
+                tail_sent,
+            } => {
+                if let Some((source, left)) = queue.front_mut() {
+                    let mut payload = Vec::with_capacity(tx.group_bytes());
+                    while payload.len() < tx.group_bytes() {
+                        payload.extend(source());
+                    }
+                    tx.push_group(&payload, &mut self.buf);
+                    *left -= 1;
+                    if *left == 0 {
+                        queue.pop_front();
+                    }
+                } else if !*tail_sent {
+                    tx.push_tail(&mut self.buf);
+                    *tail_sent = true;
+                }
             }
             Kind::Voice {
                 tx,
@@ -384,5 +497,102 @@ mod tests {
             n += b.len();
         }
         assert_eq!(n, total);
+    }
+
+    /// A file through a SuperHAMDRM job and the receiver, with a guard of 1/8. With
+    /// `SUPER_WAV` set, the audio also goes to that WAV with white noise (`SUPER_SNR`,
+    /// dB in 2.5 kHz, default 6), for an unattended run of the window; `SUPER_FILE`
+    /// names the file to send.
+    #[test]
+    fn super_job_carries_a_file() {
+        use hamdrm_core::rx::ReceiverConfig;
+        use hamdrm_core::rx::superrx::{SuperEvent, SuperReceiver};
+        use hamdrm_data::superfile::{FileEvent, FileReceiver, FileSender, SuperFile};
+
+        let s = TxSettings::default();
+        let sup = SuperSettings {
+            mode: 6,
+            guard: Guard::Eighth,
+            extra_pct: 25,
+        };
+        assert_eq!(sup.layout(&s).mode.guard(), Guard::Eighth);
+        let (block, per) = sup.block(&s).unwrap();
+        assert_eq!((block, per), (879, 2));
+        let file = match std::env::var_os("SUPER_FILE") {
+            Some(p) => SuperFile {
+                name: std::path::Path::new(&p)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                data: std::fs::read(&p).unwrap(),
+            },
+            None => SuperFile {
+                name: "a.bin".into(),
+                data: (0..9000u32).map(|i| (i * 31 % 251) as u8).collect(),
+            },
+        };
+        let mut sender = FileSender::new(&file, block, 7).unwrap();
+        let k = sender.symbols();
+        let groups = sup.groups_for(&s, k + k.div_ceil(4));
+        let sources: Vec<(BlockSource, usize)> =
+            vec![(Box::new(move || sender.next_block()), groups)];
+        let mut j = TxJob::super_groups(sources, &s, &sup).unwrap();
+        let total = j.total;
+        let mut audio = Vec::new();
+        while !j.finished() {
+            let b = j.next_block(4800);
+            assert!(!b.is_empty());
+            audio.extend(b);
+        }
+        assert_eq!(audio.len(), total);
+        audio.extend(std::iter::repeat_n(0.0, 96_000));
+
+        if let Some(path) = std::env::var_os("SUPER_WAV") {
+            let snr: f64 = std::env::var("SUPER_SNR")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(6.0);
+            let power = f64::from(s.rms as f32).powi(2);
+            let sd = (power / 10f64.powf(snr / 10.0) * 24_000.0 / 2500.0).sqrt();
+            let mut x = 0x2545_F491_4F6C_DD1Du64;
+            let mut uniform = || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: SAMPLE_RATE,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(path, spec).unwrap();
+            for v in std::iter::repeat_n(0.0, 48_000).chain(audio.iter().copied()) {
+                // Gaussian noise from 12 uniform values.
+                let g: f64 = (0..12).map(|_| uniform()).sum::<f64>() - 6.0;
+                let y = f64::from(v) + g * sd;
+                w.write_sample((y * 32767.0).clamp(-32767.0, 32767.0) as i16)
+                    .unwrap();
+            }
+            w.finalize().unwrap();
+        }
+
+        let mut rx = SuperReceiver::new(&ReceiverConfig::default());
+        let mut files = FileReceiver::new();
+        let mut got = None;
+        for chunk in audio.chunks(4800) {
+            for ev in rx.push(chunk) {
+                let SuperEvent::Group(g) = ev else { continue };
+                for b in &g.blocks {
+                    if let Some(FileEvent::Done(f)) = files.push(b.as_deref()) {
+                        got = Some(f);
+                    }
+                }
+            }
+        }
+        assert_eq!(rx.receiver().mode().guard(), Guard::Eighth);
+        assert_eq!(got, Some(file));
     }
 }

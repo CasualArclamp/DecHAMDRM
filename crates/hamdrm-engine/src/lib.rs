@@ -11,21 +11,24 @@ mod waterfall;
 pub use decdsss_rig::{
     Config as PttConfig, Method as PttMethod, Model as RigModel, Status as PttStatus,
 };
-pub use hamdrm_core::params::{Bandwidth, Interleave, Layout, Mode, MscConfig, Qam};
+pub use hamdrm_core::params::{Bandwidth, Guard, Interleave, Layout, Mode, MscConfig, Qam};
 pub use hamdrm_core::rx::{ChainVisuals, PdsAxis, ReceiverConfig, RxState, RxStatus};
 pub use hamdrm_data::bsr::BsrRequest;
-pub use tx::TxSettings;
+pub use hamdrm_super::{LADDER, THRESHOLD_DB};
+pub use tx::{SuperSettings, TxSettings};
 
 use decdsss_audio::{InputOptions, InputStream, OutputOptions, OutputStream};
 use decdsss_rig::Ptt;
 pub use hamdrm_core::Cplx;
-use hamdrm_core::fac::{AudioCoding, EXT_NEURAL_VOICE, Service, ext_has};
+use hamdrm_core::fac::{AudioCoding, EXT_NEURAL_VOICE, Service, ext_has, super_mode};
 use hamdrm_core::rx::diversity::{DiversityInput, DiversityReceiver};
+use hamdrm_core::rx::superrx::{SuperEvent, SuperReceiver};
 use hamdrm_core::rx::{Receiver, ReceiverEvent, Sideband};
 use hamdrm_data::bsr::BSR_NAME;
 use hamdrm_data::hybrid::{self, HybridLink};
 use hamdrm_data::receive::{FileEvent, FileReceiver};
 use hamdrm_data::rsfile;
+use hamdrm_data::superfile::{self, Block, FileSender, SuperFile};
 use hamdrm_voice::VoiceCodec;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -109,6 +112,13 @@ pub enum Command {
     /// Fetch the hybrid picture with this on-air name now.
     FetchHybrid(String),
     SendFiles(Vec<PathBuf>, TxSettings),
+    /// Send files in a SuperHAMDRM mode, with the fountain code.
+    SendSuperFiles(Vec<PathBuf>, TxSettings, SuperSettings),
+    /// Send this number of new blocks of the last SuperHAMDRM file.
+    SendSuperMore(usize, TxSettings, SuperSettings),
+    /// Ask the sender of the SuperHAMDRM file in reception for more blocks, in the
+    /// mode and with the guard interval of that file.
+    SendSuperRequest(TxSettings),
     /// Ask the sender of object `tid` for its missing segments.
     SendBsr(u16, TxSettings),
     /// Answer a BSR about one of our files.
@@ -193,6 +203,43 @@ pub struct BsrSeen {
     pub ours: Option<String>,
 }
 
+/// How many of the newest blocks [`SuperView::blocks`] keeps.
+pub const SUPER_BLOCKS_SHOWN: usize = 240;
+
+/// The SuperHAMDRM receiver, for the display.
+#[derive(Debug, Clone)]
+pub struct SuperView {
+    /// The mode of the last group (index in [`LADDER`]).
+    pub mode: usize,
+    /// The OFDM mode (numerology and guard interval) of the signal.
+    pub ofdm: Mode,
+    /// SNR of the cells of the last group, from its header, dB.
+    pub snr_db: f64,
+    /// When the last group came.
+    pub last: Instant,
+    /// The newest blocks: good or lost.
+    pub blocks: VecDeque<bool>,
+    /// LDPC iterations of the blocks of the last group.
+    pub iterations: Vec<usize>,
+    /// The file in reception: independent blocks so far, and blocks necessary.
+    pub file: Option<(usize, usize)>,
+    /// Good and lost blocks since that file started.
+    pub file_blocks: (usize, usize),
+}
+
+/// The last SuperHAMDRM file we sent, for a repeat.
+#[derive(Debug, Clone)]
+pub struct SuperSentView {
+    pub name: String,
+    /// Blocks necessary for the file, and blocks sent so far.
+    pub symbols: usize,
+    pub sent: usize,
+    /// Payload bytes of a block: a repeat needs a mode with the same value.
+    pub block_bytes: usize,
+    /// The newest request that a receiver sent for this file: blocks.
+    pub requested: Option<usize>,
+}
+
 /// Transmit progress.
 #[derive(Debug, Clone)]
 pub struct TxView {
@@ -240,6 +287,9 @@ pub struct View {
     pub voice: Option<VoiceView>,
     /// Neural voice weights present.
     pub neural_ready: bool,
+    /// The SuperHAMDRM receiver, once it gave a group.
+    pub superrx: Option<SuperView>,
+    pub super_sent: Option<SuperSentView>,
 }
 
 /// One branch of a diversity input.
@@ -359,6 +409,15 @@ struct Worker {
     output: Option<OutputStream>,
     ptt: Arc<Ptt>,
     rx: Receiver,
+    /// The SuperHAMDRM receiver, on the same audio as `rx`.
+    sup: SuperReceiver,
+    sup_files: superfile::FileReceiver,
+    sup_view: Option<SuperView>,
+    /// The last SuperHAMDRM file we sent.
+    sup_sent: Option<(FileSender, SuperSentView)>,
+    /// When the last request for it came (one request is in many blocks).
+    sup_request_at: Option<Instant>,
+    sup_id: u8,
     /// The combined receiver of an I/Q input (then `rx` idles).
     div: Option<DiversityReceiver>,
     div_names: Vec<String>,
@@ -397,6 +456,15 @@ impl Worker {
         let ptt = Arc::new(Ptt::open(opts.ptt.clone()));
         let mut w = Self {
             rx: Receiver::new(opts.rx.clone()),
+            sup: SuperReceiver::new(&opts.rx),
+            sup_files: superfile::FileReceiver::new(),
+            sup_view: None,
+            sup_sent: None,
+            sup_request_at: None,
+            // A start value that differs from run to run.
+            sup_id: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_millis() as u8),
             div: None,
             div_names: Vec::new(),
             files: FileReceiver::new(),
@@ -566,6 +634,7 @@ impl Worker {
             v.eof = false;
         }
         self.rx.restart();
+        self.sup = SuperReceiver::new(&self.opts.rx);
         self.opts.input = input;
     }
 
@@ -676,6 +745,9 @@ impl Worker {
                 let what = format!("sending {}", names.join(", "));
                 self.start_job(TxJob::files(&files, &s), what);
             }
+            Command::SendSuperFiles(paths, s, sup) => self.send_super_files(&paths, &s, &sup),
+            Command::SendSuperMore(blocks, s, sup) => self.send_super_more(blocks, &s, &sup),
+            Command::SendSuperRequest(s) => self.send_super_request(&s),
             Command::SendBsr(tid, s) => match self.files.bsr_for(tid) {
                 Some(req) if !req.missing.is_empty() || !req.header_ok => {
                     let what = format!("BSR: {} segments of transport {tid}", req.missing.len());
@@ -762,6 +834,222 @@ impl Worker {
         }
     }
 
+    fn send_super_files(&mut self, paths: &[PathBuf], s: &TxSettings, sup: &SuperSettings) {
+        let Some((block_bytes, _)) = sup.block(s) else {
+            self.log("this layout cannot carry the SuperHAMDRM mode");
+            return;
+        };
+        let mut sources: Vec<(tx::BlockSource, usize)> = Vec::new();
+        let mut names = Vec::new();
+        let mut last = None;
+        for p in paths {
+            let data = match std::fs::read(p) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.log(format!("{}: {e}", p.display()));
+                    continue;
+                }
+            };
+            let name = file_name(p);
+            self.sup_id = self.sup_id.wrapping_add(1);
+            let file = SuperFile {
+                name: name.clone(),
+                data,
+            };
+            let Some(mut sender) = FileSender::new(&file, block_bytes, self.sup_id) else {
+                self.log(format!("{name} is too large for this mode"));
+                continue;
+            };
+            let k = sender.symbols();
+            let blocks = k + (k * sup.extra_pct as usize).div_ceil(100);
+            let groups = sup.groups_for(s, blocks);
+            let per = sup.block(s).map_or(1, |b| b.1);
+            // The job gets a copy; ours moves on to the first block after the job.
+            let mut copy = sender.clone();
+            sources.push((Box::new(move || copy.next_block()), groups));
+            sender.set_next((groups * per).min(usize::from(u16::MAX)) as u16);
+            last = Some((
+                sender,
+                SuperSentView {
+                    name: name.clone(),
+                    symbols: k,
+                    sent: groups * per,
+                    block_bytes,
+                    requested: None,
+                },
+            ));
+            names.push(name);
+        }
+        if sources.is_empty() {
+            return;
+        }
+        let Some(job) = TxJob::super_groups(sources, s, sup) else {
+            return;
+        };
+        let what = format!(
+            "sending {} (Super {}, {})",
+            names.join(", "),
+            sup.mode,
+            LADDER[sup.mode]
+        );
+        if self.job.is_none() {
+            self.sup_sent = last;
+            self.sup_request_at = None;
+        }
+        self.start_job(job, what);
+    }
+
+    fn send_super_more(&mut self, blocks: usize, s: &TxSettings, sup: &SuperSettings) {
+        let block = sup.block(s);
+        let Some((sender, view)) = self.sup_sent.as_mut() else {
+            self.log("no SuperHAMDRM file to send more of");
+            return;
+        };
+        let Some((_, per)) = block.filter(|b| b.0 == sender.block_bytes()) else {
+            let msg = format!(
+                "more blocks of {} need a mode with the same code rate ({} bytes in a block)",
+                view.name,
+                sender.block_bytes()
+            );
+            self.log(msg);
+            return;
+        };
+        if self.job.is_some() {
+            self.log("busy transmitting");
+            return;
+        }
+        let groups = sup.groups_for(s, blocks.max(1));
+        let mut copy = sender.clone();
+        let sources: Vec<(tx::BlockSource, usize)> =
+            vec![(Box::new(move || copy.next_block()), groups)];
+        let Some(job) = TxJob::super_groups(sources, s, sup) else {
+            return;
+        };
+        sender.set_next(sender.sent().wrapping_add((groups * per) as u16));
+        view.sent += groups * per;
+        view.requested = None;
+        let what = format!("sending {} more blocks of {}", groups * per, view.name);
+        self.start_job(job, what);
+    }
+
+    fn send_super_request(&mut self, s: &TxSettings) {
+        let (Some(req), Some(v)) = (self.sup_files.request(), self.sup_view.as_ref()) else {
+            self.log("no SuperHAMDRM file in reception");
+            return;
+        };
+        // The mode and the guard interval of the file, so that the block size fits
+        // and the sender's receiver knows the signal.
+        let sup = SuperSettings {
+            mode: v.mode,
+            guard: v.ofdm.guard(),
+            extra_pct: 0,
+        };
+        let mut s = s.clone();
+        s.msc.layout = Layout::new(v.ofdm, s.msc.layout.bandwidth);
+        let count = match Block::parse(&req) {
+            Some(Block::Request { count, .. }) => count,
+            _ => 0,
+        };
+        // The request is in all blocks of two groups after the lead-in group.
+        let groups = sup.groups_for(&s, 1) + 1;
+        let sources: Vec<(tx::BlockSource, usize)> = vec![(Box::new(move || req.clone()), groups)];
+        if let Some(job) = TxJob::super_groups(sources, &s, &sup) {
+            self.start_job(job, format!("request for {count} more blocks"));
+        }
+    }
+
+    /// One group from the SuperHAMDRM receiver.
+    fn super_group(&mut self, g: hamdrm_super::GroupResult) {
+        let ofdm = self.sup.receiver().mode();
+        if self.sup_view.as_ref().is_none_or(|v| {
+            v.mode != g.mode || v.ofdm != ofdm || v.last.elapsed() > Duration::from_secs(30)
+        }) {
+            self.log(format!(
+                "receiving Super {} ({}), mode {ofdm}",
+                g.mode, LADDER[g.mode]
+            ));
+        }
+        let mut blocks = self.sup_view.take().map(|v| v.blocks).unwrap_or_default();
+        for b in &g.blocks {
+            blocks.push_back(b.is_some());
+            if let Some(req) = b.as_deref().and_then(Block::parse)
+                && matches!(req, Block::Request { .. })
+            {
+                self.super_request(b.as_deref().unwrap_or_default());
+            }
+            match self.sup_files.push(b.as_deref()) {
+                Some(superfile::FileEvent::Started { symbols, .. }) => {
+                    self.log(format!("SuperHAMDRM file: {symbols} blocks necessary"));
+                }
+                Some(superfile::FileEvent::Done(f)) => {
+                    let (good, lost) = self.sup_files.blocks();
+                    self.log(format!("file complete: {good} good blocks, {lost} lost"));
+                    self.save_file(f.name, &f.data, Some(format!("Super {}", g.mode)));
+                }
+                Some(superfile::FileEvent::Failed) => {
+                    self.log("SuperHAMDRM file: bad CRC, starting again");
+                }
+                None => {}
+            }
+        }
+        while blocks.len() > SUPER_BLOCKS_SHOWN {
+            blocks.pop_front();
+        }
+        self.sup_view = Some(SuperView {
+            mode: g.mode,
+            ofdm,
+            snr_db: g.snr_db,
+            last: Instant::now(),
+            blocks,
+            iterations: g.iterations,
+            file: self.sup_files.progress(),
+            file_blocks: self.sup_files.blocks(),
+        });
+    }
+
+    /// A request block arrived: is it about our last file?
+    fn super_request(&mut self, block: &[u8]) {
+        let Some((sender, view)) = self.sup_sent.as_mut() else {
+            return;
+        };
+        let Some(count) = sender.requested(block) else {
+            return;
+        };
+        // One request is in all blocks of its groups.
+        if self
+            .sup_request_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.sup_request_at = Some(Instant::now());
+        view.requested = Some(usize::from(count));
+        let name = view.name.clone();
+        self.log(format!(
+            "request from {}: {count} more blocks of our {name}",
+            self.heard.as_deref().unwrap_or("?")
+        ));
+    }
+
+    fn save_file(&mut self, name: String, data: &[u8], rs: Option<String>) {
+        let _ = std::fs::create_dir_all(&self.opts.out_dir);
+        let path = unique_path(&self.opts.out_dir, &name);
+        match std::fs::write(&path, data) {
+            Ok(()) => {
+                self.log(format!("received {name} ({} bytes)", data.len()));
+                self.rx_files.push(RxFile {
+                    path,
+                    name,
+                    from: self.heard.clone(),
+                    when: SystemTime::now(),
+                    rs,
+                    bytes: data.len(),
+                });
+            }
+            Err(e) => self.log(format!("saving {name}: {e}")),
+        }
+    }
+
     fn start_job(&mut self, job: TxJob, what: String) {
         if self.job.is_some() {
             self.log("busy transmitting");
@@ -808,6 +1096,7 @@ impl Worker {
             let _ = s.read(n);
         }
         self.rx.restart();
+        self.sup = SuperReceiver::new(&self.opts.rx);
     }
 
     fn transmit_step(&mut self) {
@@ -911,6 +1200,11 @@ impl Worker {
         for ev in self.rx.push(&block) {
             self.rx_event(ev);
         }
+        for ev in self.sup.push(&block) {
+            if let SuperEvent::Group(g) = ev {
+                self.super_group(g);
+            }
+        }
     }
 
     /// 40 ms of every I/Q recording into the combined receiver.
@@ -984,6 +1278,9 @@ impl Worker {
 
     fn rx_event(&mut self, ev: ReceiverEvent) {
         match ev {
+            // The HamDRM receiver finds the pilots of a SuperHAMDRM signal again and
+            // again where it cannot lock (another guard interval): say it once.
+            ReceiverEvent::SignalFound { .. } if self.super_active() => {}
             ReceiverEvent::SignalFound { dc_hz } => self.log(format!("signal at {dc_hz:.0} Hz")),
             ReceiverEvent::Configured(c) => self.log(format!("receiving {c}")),
             ReceiverEvent::Fac { fac, label } => {
@@ -1006,7 +1303,13 @@ impl Worker {
                     let c = f.cell_error_rate;
                     self.msc_cer = Some(self.msc_cer.map_or(c, |a| a + 0.3 * (c - a)));
                 }
-                self.msc_frame(&f.bytes);
+                // The cells of a SuperHAMDRM signal are not HamDRM packets.
+                if !self
+                    .service
+                    .is_some_and(|(_, ext)| super_mode(ext).is_some())
+                {
+                    self.msc_frame(&f.bytes);
+                }
             }
             _ => {}
         }
@@ -1130,24 +1433,7 @@ impl Worker {
             FileEvent::File { name, data, .. } if hybrid::is_hybrid_name(&name) => {
                 self.hybrid_pointer(name, &data);
             }
-            FileEvent::File { name, data, rs, .. } => {
-                let _ = std::fs::create_dir_all(&self.opts.out_dir);
-                let path = unique_path(&self.opts.out_dir, &name);
-                match std::fs::write(&path, &data) {
-                    Ok(()) => {
-                        self.log(format!("received {name} ({} bytes)", data.len()));
-                        self.rx_files.push(RxFile {
-                            path,
-                            name,
-                            from: self.heard.clone(),
-                            when: SystemTime::now(),
-                            rs,
-                            bytes: data.len(),
-                        });
-                    }
-                    Err(e) => self.log(format!("saving {name}: {e}")),
-                }
-            }
+            FileEvent::File { name, data, rs, .. } => self.save_file(name, &data, rs),
             FileEvent::Bsr(req) => {
                 let ours = self
                     .sent
@@ -1318,6 +1604,12 @@ impl Worker {
                 vis.chain.msc = d.last_cells().to_vec();
                 (vis, d.status())
             }
+            // While SuperHAMDRM groups come, their receiver has the lock (it also
+            // holds one where the HamDRM receiver cannot: low SNR, other guards).
+            None if self.super_active() => (
+                self.sup.receiver().visuals(),
+                self.sup.receiver().status().clone(),
+            ),
             None => (self.rx.visuals(), self.rx.status().clone()),
         };
         let diversity = self.div.as_ref().map(|d| {
@@ -1422,6 +1714,15 @@ impl Worker {
         v.msc_cer = self.msc_cer.filter(|_| !acquiring);
         v.voice.clone_from(&self.voice_view);
         v.neural_ready = neural_weights().is_some();
+        v.superrx.clone_from(&self.sup_view);
+        v.super_sent = self.sup_sent.as_ref().map(|x| x.1.clone());
+    }
+
+    /// A SuperHAMDRM group came in the last 20 s.
+    fn super_active(&self) -> bool {
+        self.sup_view
+            .as_ref()
+            .is_some_and(|v| v.last.elapsed() < Duration::from_secs(20))
     }
 }
 
@@ -1523,6 +1824,21 @@ pub use decdsss_rig;
 pub fn frame_bytes(msc: &MscConfig) -> usize {
     let map = hamdrm_core::cellmap::CellMap::new(msc.layout);
     hamdrm_core::mlc::MlcParams::for_config(msc, map.msc_cells_per_frame).total_bits() / 8
+}
+
+/// Blocks necessary for a file of `size` bytes with a name of `name_len` bytes in a
+/// SuperHAMDRM mode, and the air time of the file with its repair blocks, seconds.
+pub fn super_estimate(
+    s: &TxSettings,
+    sup: &SuperSettings,
+    size: usize,
+    name_len: usize,
+) -> Option<(usize, f64)> {
+    let (block, _) = sup.block(s)?;
+    let k = (size + name_len + 5).div_ceil(block - superfile::BLOCK_OVERHEAD);
+    let blocks = k + (k * sup.extra_pct as usize).div_ceil(100);
+    let secs = sup.groups_for(s, blocks) as f64 * sup.group_seconds(s)?;
+    Some((k, secs + s.msc.layout.mode.frame_seconds()))
 }
 
 /// Rough air time of a file of `size` bytes (lead-in, header, RS overhead included).

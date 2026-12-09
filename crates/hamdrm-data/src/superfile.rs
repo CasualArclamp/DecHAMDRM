@@ -185,6 +185,11 @@ impl FileSender {
         self.enc.k()
     }
 
+    /// The block size this sender was made for.
+    pub fn block_bytes(&self) -> usize {
+        self.block_bytes
+    }
+
     /// Blocks made so far.
     pub fn sent(&self) -> u16 {
         self.next

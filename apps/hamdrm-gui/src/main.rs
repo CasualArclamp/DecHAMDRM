@@ -7,6 +7,7 @@
 //! received files and the log.
 //!
 //! `dechamdrm-gui [FILE.wav [--speed X]] [--out-dir DIR] [--screenshot OUT.png --after SECS]`
+//! (`--super MODE` shows the SuperHAMDRM transmit card in such a run).
 
 mod chantab;
 mod plots;
@@ -22,8 +23,9 @@ use eframe::egui::{
 };
 use hamdrm_engine::decdsss_rig::{self, Method, Model};
 use hamdrm_engine::{
-    Bandwidth, Command, Engine, Input, Interleave, Layout, Mode, MscConfig, Options, PttConfig,
-    Qam, ReceiverConfig, RxState, TxSettings, View, VoiceKind,
+    Bandwidth, Command, Engine, Guard, Input, Interleave, LADDER, Layout, Mode, MscConfig, Options,
+    PttConfig, Qam, ReceiverConfig, RxState, SuperSettings, THRESHOLD_DB, TxSettings, View,
+    VoiceKind,
 };
 use prefs::Prefs;
 use std::collections::HashMap;
@@ -82,6 +84,9 @@ struct App {
     /// The picture being received, as far as it can be shown.
     preview: Option<Preview>,
     id_text: String,
+    /// Blocks for "Send more", and the request it was last set from.
+    more_blocks: usize,
+    more_seen: Option<usize>,
     tuning: bool,
     show_settings: bool,
     jp2: Option<Jp2Window>,
@@ -123,6 +128,14 @@ impl App {
             lead_in: p.lead_in,
             dc_freq: p.dc_freq,
             rms: p.level,
+        }
+    }
+
+    fn super_settings(&self) -> SuperSettings {
+        SuperSettings {
+            mode: self.prefs.super_mode,
+            guard: self.prefs.super_guard,
+            extra_pct: self.prefs.super_extra,
         }
     }
 
@@ -305,6 +318,11 @@ impl App {
 
     // ---------------------------------------------------------------- receiver
     fn receiver(&mut self, ui: &mut Ui) {
+        let sup = self
+            .view
+            .superrx
+            .as_ref()
+            .filter(|v| v.last.elapsed().as_secs_f64() < 20.0);
         let st = self.view.status.clone();
         rxcard::show(
             ui,
@@ -314,6 +332,13 @@ impl App {
                 crc_errors: self.view.crc_errors,
                 voice: self.view.voice.as_ref().map(|v| (v.good, v.bad)),
                 heard: st.label.as_deref(),
+                sup: sup.map(|v| rxcard::Super {
+                    mode: v.mode,
+                    iterations: &v.iterations,
+                    // The newest 12 blocks: the health now, not the lead-in.
+                    good: v.blocks.iter().rev().take(12).filter(|b| **b).count(),
+                    lost: v.blocks.iter().rev().take(12).filter(|b| !**b).count(),
+                }),
             },
         );
         let wav = || rfd::FileDialog::new().add_filter("WAV recordings", &["wav"]);
@@ -376,9 +401,10 @@ impl App {
         }
         ui.add_space(6.0);
         heading(ui, "Receiving");
+        self.super_receiving(ui);
         let mut objs = self.view.objects.clone();
         objs.sort_by_key(|o| std::cmp::Reverse(o.received));
-        if objs.is_empty() {
+        if objs.is_empty() && self.view.superrx.is_none() {
             ui.label(RichText::new("nothing yet").color(FAINT));
         }
         for o in objs.iter().take(3) {
@@ -593,10 +619,218 @@ impl App {
         }
     }
 
+    /// The SuperHAMDRM rows of the settings grid: guard interval and repair blocks.
+    fn super_rows(&mut self, ui: &mut Ui) {
+        // The guard intervals of this numerology, from the shortest.
+        let mut guards: Vec<Mode> = Guard::ALL
+            .iter()
+            .filter_map(|&g| self.prefs.mode.with_guard(g))
+            .collect();
+        guards.sort_by_key(|m| m.guard_len());
+        guards.dedup();
+        let mut i = guards
+            .iter()
+            .position(|m| m.guard() == self.prefs.super_guard)
+            .or_else(|| guards.iter().position(|m| m.guard() == Guard::Standard))
+            .unwrap_or(0);
+        ui.label("Guard").on_hover_text(
+            "The guard interval as a fraction of the useful symbol, as in DVB-T. A \
+             shorter guard gives more data in a second; the echoes of the path must \
+             be shorter than the guard.",
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 80.0;
+            ui.add(egui::Slider::new(&mut i, 0..=guards.len() - 1).show_value(false));
+            let m = guards[i];
+            let (n, d) = m.guard_ratio();
+            ui.label(RichText::new(format!("{n}/{d}")).strong().color(TEXT));
+            ui.label(
+                RichText::new(format!(
+                    "{:.2} ms{}",
+                    m.guard_len() as f64 / 48.0,
+                    if m.guard() == Guard::Standard {
+                        "  HamDRM"
+                    } else {
+                        ""
+                    }
+                ))
+                .color(DIM),
+            )
+            .on_hover_text(
+                "Only with the HamDRM guard can EasyPal, EasyDRF and QSSTV read the \
+                 callsign. 1/16 needs about 0 dB for the lock, 1/32 about 6 dB.",
+            );
+        });
+        self.prefs.super_guard = guards[i].guard();
+        ui.end_row();
+        ui.label("Extra").on_hover_text(
+            "Repair blocks sent after the file, in percent of the file. A receiver \
+             needs as many good blocks as the file has, whichever they are.",
+        );
+        ui.add(egui::Slider::new(&mut self.prefs.super_extra, 0..=100).suffix(" %"));
+        ui.end_row();
+    }
+
+    /// The SuperHAMDRM ladder: all modes with their thresholds, and a line at the
+    /// SNR that the receiver measures now.
+    fn ladder(&mut self, ui: &mut Ui, s: &TxSettings) {
+        let snr = self
+            .view
+            .status
+            .snr_db
+            .filter(|_| self.view.status.state != RxState::Acquisition);
+        ui.label(
+            RichText::new("Mode            works from   speed")
+                .color(DIM)
+                .size(10.5),
+        )
+        .on_hover_text(
+            "The SNR (in 2.5 kHz) from which each mode works in white noise. A \
+                 fading HF channel needs 3 to 5 dB more. The line is the SNR that this \
+                 receiver measures now: the modes above it would work here.",
+        );
+        let mut line_done = false;
+        let snr_line = |ui: &mut Ui, v: f64| {
+            ui.horizontal(|ui| {
+                let w = ui.available_width();
+                let (r, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
+                let p = ui.painter();
+                p.line_segment(
+                    [pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)],
+                    Stroke::new(1.0, VFO),
+                );
+                let text = format!(" SNR now {v:.1} dB ");
+                let g = p.layout_no_wrap(text, FontId::proportional(10.5), VFO);
+                let at = pos2(
+                    r.right() - g.size().x - 8.0,
+                    r.center().y - g.size().y / 2.0,
+                );
+                p.rect_filled(egui::Rect::from_min_size(at, g.size()), 0.0, PANEL);
+                p.galley(at, g, VFO);
+            });
+        };
+        for (i, mc) in LADDER.iter().enumerate() {
+            let thr = THRESHOLD_DB[i];
+            if let Some(v) = snr
+                && !line_done
+                && thr > v
+            {
+                snr_line(ui, v);
+                line_done = true;
+            }
+            let one = SuperSettings {
+                mode: i,
+                ..self.super_settings()
+            };
+            let rate = match (one.block(s), one.group_seconds(s)) {
+                (Some((bytes, blocks)), Some(t)) => (bytes * blocks * 8) as f64 / t,
+                _ => 0.0,
+            };
+            let selected = self.prefs.super_mode == i;
+            let colour = match snr {
+                _ if selected => WHITE,
+                Some(v) if thr <= v => GOOD,
+                Some(_) => FAINT,
+                None => TEXT,
+            };
+            let text = format!(
+                "{i:>2}  {:<11} {thr:>5.1} dB  {rate:>5.0} bit/s",
+                mc.to_string()
+            );
+            if ui
+                .selectable_label(
+                    selected,
+                    RichText::new(text).monospace().size(11.5).color(colour),
+                )
+                .clicked()
+            {
+                self.prefs.super_mode = i;
+            }
+        }
+        if let Some(v) = snr
+            && !line_done
+        {
+            snr_line(ui, v);
+        }
+    }
+
+    /// The SuperHAMDRM receiver: mode, blocks, and the file in reception.
+    fn super_receiving(&mut self, ui: &mut Ui) {
+        let Some(v) = self.view.superrx.clone() else {
+            return;
+        };
+        let fresh = v.last.elapsed().as_secs_f64() < 30.0;
+        if !fresh && v.file.is_none() {
+            return;
+        }
+        let (n, d) = v.ofdm.guard_ratio();
+        ui.label(
+            RichText::new(format!(
+                "Super {} · {} · guard {n}/{d} · {:.1} dB",
+                v.mode, LADDER[v.mode], v.snr_db
+            ))
+            .color(if fresh { GOOD } else { DIM }),
+        );
+        // The newest blocks: good or lost.
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(vec2(w, 10.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(r, 2.0, WELL_BAR);
+        let dx = (w / v.blocks.len().max(40) as f32).max(1.0);
+        for (i, &ok) in v.blocks.iter().enumerate() {
+            let x = r.left() + i as f32 * dx;
+            p.rect_filled(
+                egui::Rect::from_min_size(pos2(x, r.top()), vec2((dx - 1.0).max(1.0), r.height())),
+                0.0,
+                if ok { GOOD } else { BAD },
+            );
+        }
+        ui.label(
+            RichText::new(format!("LDPC iterations {:?}", v.iterations))
+                .color(DIM)
+                .size(10.5),
+        );
+        if let Some((have, need)) = v.file {
+            let (good, lost) = v.file_blocks;
+            ui.add(
+                egui::ProgressBar::new(have as f32 / need.max(1) as f32)
+                    .text(format!("{have} of {need} blocks  ({lost} lost)")),
+            );
+            // As the engine counts: the missing blocks at the loss so far, plus one.
+            let pass = (good as f64 / (good + lost).max(1) as f64).max(0.25);
+            let ask = ((need - have) as f64 / pass).ceil() as usize + 1;
+            let busy = self.view.tx.is_some();
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(format!("Ask for {ask} more blocks")).small(),
+                )
+                .on_hover_text(
+                    "Sends a short request in the mode of the file. The sender then \
+                     sends new blocks; any of them fill the file.",
+                )
+                .clicked()
+            {
+                self.engine.send(Command::SendSuperRequest(self.settings()));
+            }
+        }
+        ui.add_space(4.0);
+    }
+
     // ---------------------------------------------------------------- transmit
     fn transmit(&mut self, ui: &mut Ui) {
         heading(ui, "Transmit");
         let busy = self.view.tx.is_some();
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.prefs.super_on, false, "HamDRM")
+                .on_hover_text("The modes of EasyPal, EasyDRF and QSSTV.");
+            ui.selectable_value(&mut self.prefs.super_on, true, "SuperHAMDRM")
+                .on_hover_text(
+                    "DecHAMDRM's own modes: LDPC + BCH codes and a fountain code for the \
+                     file. Only DecHAMDRM receives them.",
+                );
+        });
+        let sup_on = self.prefs.super_on;
         egui::Grid::new("txset")
             .num_columns(2)
             .spacing([8.0, 4.0])
@@ -621,6 +855,10 @@ impl App {
                     ui.selectable_value(&mut self.prefs.bandwidth, Bandwidth::Wide, "2.5 kHz");
                 });
                 ui.end_row();
+                if sup_on {
+                    self.super_rows(ui);
+                    return;
+                }
                 ui.label("QAM");
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.prefs.qam, Qam::Qam4, "4");
@@ -653,15 +891,20 @@ impl App {
                 ui.end_row();
             });
         let s = self.settings();
-        let bytes = hamdrm_engine::frame_bytes(&s.msc);
-        ui.label(
-            RichText::new(format!(
-                "{} bytes / 400 ms  ≈ {:.0} bit/s",
-                bytes,
-                (bytes - 14) as f64 * 8.0 / 0.4
-            ))
-            .color(DIM),
-        );
+        let sup = self.super_settings();
+        if sup_on {
+            self.ladder(ui, &s);
+        } else {
+            let bytes = hamdrm_engine::frame_bytes(&s.msc);
+            ui.label(
+                RichText::new(format!(
+                    "{} bytes / 400 ms  ≈ {:.0} bit/s",
+                    bytes,
+                    (bytes - 14) as f64 * 8.0 / 0.4
+                ))
+                .color(DIM),
+            );
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.button("Add files…").clicked()
@@ -685,10 +928,17 @@ impl App {
         });
         for q in &self.queue {
             let size = std::fs::metadata(q).map(|m| m.len()).unwrap_or(0);
-            let secs = hamdrm_engine::estimate_seconds(&s, size as usize);
-            ui.label(
-                RichText::new(format!("{}  {} B  ~{secs:.0} s", file_label(q), size)).color(TEXT),
-            );
+            let text = if sup_on {
+                let name = file_label(q);
+                match hamdrm_engine::super_estimate(&s, &sup, size as usize, name.len()) {
+                    Some((k, secs)) => format!("{name}  {size} B  {k} blocks  ~{secs:.0} s"),
+                    None => format!("{name}  {size} B"),
+                }
+            } else {
+                let secs = hamdrm_engine::estimate_seconds(&s, size as usize);
+                format!("{}  {} B  ~{secs:.0} s", file_label(q), size)
+            };
+            ui.label(RichText::new(text).color(TEXT));
         }
         if self.queue.is_empty() {
             ui.label(RichText::new("drop files here or add them").color(FAINT));
@@ -699,10 +949,12 @@ impl App {
                 egui::Button::new(RichText::new("Send").strong()),
             );
             if send.clicked() {
-                self.engine.send(Command::SendFiles(
-                    std::mem::take(&mut self.queue),
-                    s.clone(),
-                ));
+                let files = std::mem::take(&mut self.queue);
+                self.engine.send(if sup_on {
+                    Command::SendSuperFiles(files, s.clone(), sup)
+                } else {
+                    Command::SendFiles(files, s.clone())
+                });
             }
             if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() {
                 self.engine.send(Command::StopTx);
@@ -712,6 +964,43 @@ impl App {
                 self.engine.send(Command::Tune(self.tuning, s.clone()));
             }
         });
+        if sup_on && let Some(sent) = self.view.super_sent.clone() {
+            // A repeat: new blocks of the last file. A request sets the number.
+            if let Some(n) = sent.requested
+                && self.more_seen != sent.requested
+            {
+                self.more_blocks = n;
+            }
+            self.more_seen = sent.requested;
+            if self.more_blocks == 0 {
+                self.more_blocks = sent.symbols.div_ceil(4).max(1);
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.more_blocks)
+                        .range(1..=4096)
+                        .suffix(" blocks"),
+                );
+                let same = sup.block(&s).is_some_and(|b| b.0 == sent.block_bytes);
+                let b = ui
+                    .add_enabled(!busy && same, egui::Button::new("Send more"))
+                    .on_hover_text(format!(
+                        "New repair blocks of {} ({} sent, the file is {}). Any of them \
+                         helps a receiver that is not complete.",
+                        sent.name, sent.sent, sent.symbols
+                    ))
+                    .on_disabled_hover_text(
+                        "More blocks need a mode with the same code rate as the file.",
+                    );
+                if b.clicked() {
+                    self.engine
+                        .send(Command::SendSuperMore(self.more_blocks, s.clone(), sup));
+                }
+                if let Some(n) = sent.requested {
+                    ui.label(RichText::new(format!("request: {n}")).color(AMBER));
+                }
+            });
+        }
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.id_text)
@@ -1586,6 +1875,7 @@ fn main() -> eframe::Result {
     let mut jp2_arg: Option<PathBuf> = None;
     let mut jp2_quality: Option<u32> = None;
     let (mut tx_qam, mut tx_prot): (Option<String>, Option<u8>) = (None, None);
+    let mut tx_super: Option<usize> = None;
     let mut hybrid_fetch = false;
     let (mut file, mut speed, mut out_dir, mut shot_path, mut after) =
         (None, 1.0, None, None, 10.0);
@@ -1604,6 +1894,8 @@ fn main() -> eframe::Result {
             // Transmit settings for a screenshot (unattended runs use default settings).
             "--qam" => tx_qam = args.next(),
             "--prot" => tx_prot = args.next().and_then(|v| v.parse().ok()),
+            // Show the SuperHAMDRM transmit card with this mode.
+            "--super" => tx_super = args.next().and_then(|v| v.parse().ok()),
             "--hybrid-fetch" => hybrid_fetch = true,
             "--iq" => iq = true,
             // Live I/Q from this stereo input device (also in unattended runs).
@@ -1630,6 +1922,10 @@ fn main() -> eframe::Result {
         _ => {}
     }
     prefs.hybrid_fetch |= hybrid_fetch;
+    if let Some(m) = tx_super {
+        prefs.super_on = true;
+        prefs.super_mode = m.min(LADDER.len() - 1);
+    }
     if let Some(p) = tx_prot {
         prefs.protection = p.min(1);
     }
@@ -1712,6 +2008,8 @@ fn main() -> eframe::Result {
                 previewer: progressive::Previewer::new(),
                 preview: None,
                 id_text: String::new(),
+                more_blocks: 0,
+                more_seen: None,
                 tuning: false,
                 show_settings: false,
                 jp2: None,
