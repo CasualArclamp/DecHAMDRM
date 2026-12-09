@@ -269,6 +269,10 @@ pub enum ReceiverEvent {
         old: Mode,
         new: Mode,
     },
+    /// A TUNE signal of SuperTEST (three carriers and no data): its message.
+    Tune {
+        message: crate::testcarrier::TestMessage,
+    },
     /// Synchronisation was lost; acquisition restarted.
     Restarted,
     /// The symbol timing jumped; timing and frame sync are re-acquired, keeping the
@@ -373,6 +377,8 @@ pub struct Receiver {
     /// A change of the guard interval that the FAC announced: the new mode, and
     /// the frames that still end with the old guard.
     guard_switch: Option<(Mode, u8)>,
+    /// Reads the SuperTEST message of a TUNE signal while there is no lock.
+    tune: crate::testcarrier::TuneReader,
     good_facs: usize,
     delayed_cnt: usize,
     delayed_done: bool,
@@ -429,6 +435,7 @@ impl Receiver {
             symbols_without_fac: 0,
             bad_facs: 0,
             guard_switch: None,
+            tune: crate::testcarrier::TuneReader::new(),
             good_facs: 0,
             delayed_cnt: DELAYED_TRACKING_FACS,
             delayed_done: false,
@@ -454,6 +461,11 @@ impl Receiver {
         &self.cfg
     }
 
+    /// The SuperTEST message that the tune reader has (`testcarrier::TuneReader`).
+    pub fn tune_state(&self) -> Option<crate::testcarrier::TestState> {
+        self.tune.state()
+    }
+
     pub fn status(&self) -> &RxStatus {
         &self.status
     }
@@ -473,8 +485,19 @@ impl Receiver {
             }
             _ => None,
         };
+        let mut chain = self.chain.as_ref().map(|c| c.visuals()).unwrap_or_default();
+        // The tune reader gives the TEST diagram when the chain has no message.
+        // On a TUNE signal the chain reads a message now and then, with a timing
+        // that is not correct: the reader also wins when it has many more
+        // results (it has four in the time of one message).
+        if let Some(state) = self.tune.state()
+            && chain.test_state.is_none_or(|c| state.good > 8 * c.good)
+        {
+            chain.test = self.tune.points().to_vec();
+            chain.test_state = Some(state);
+        }
         Visuals {
-            chain: self.chain.as_ref().map(|c| c.visuals()).unwrap_or_default(),
+            chain,
             spectrum_db: self.spectrum.db(),
             spectrum_bin_hz: InputSpectrum::bin_hz(),
             dc_hz,
@@ -564,6 +587,17 @@ impl Receiver {
         self.input.process(chunk, &mut self.conv);
         self.samples_in += (chunk.len() / self.cfg.channels.max(1)) as i64;
         self.spectrum.push(&self.conv);
+        // A TUNE signal gives no lock: its message has its own reader, which
+        // gets all samples (the receiver starts again and again on such a
+        // signal, and a FAC with errors can pass its CRC there).
+        if self.tune.push(&self.conv, self.dc_hz)
+            && let Some(state) = self.tune.state()
+            && state.good == 1
+        {
+            self.events.push(ReceiverEvent::Tune {
+                message: state.message,
+            });
+        }
         self.res.clear();
         let fs = Real::from(SAMPLE_RATE);
         let sro = self.sro_hz.clamp(-MAX_SRO_HZ, MAX_SRO_HZ);

@@ -1066,15 +1066,33 @@ Other changes of this date:
 
 ### TUNE in SuperTEST (2026-12-09)
 
-- With SuperTEST selected, *Tune* sends the three frequency pilots as OFDM
-  symbols of the selected guard interval, with the SuperTEST message (mode,
-  depth, frame offset 0) on the first and the last one
-  (`testcarrier::TuneSignal`). With HamDRM or SuperHAMDRM it sends the three
-  plain tones of EasyDRF.
-- Test `test_tune`: the message reader gets 11 of 12 messages from 20 s with
-  the symbol timing known.
-- The receiver does not show this message: it finds no symbol timing on three
-  carriers. A reader that takes the timing from the Barker code is open.
+- With SuperTEST selected, *Tune* sends three continuous tones at the frequency
+  pilots. In each OFDM symbol period of the selected guard interval the first
+  and the last tone carry the SuperTEST message (mode, depth, frame offset 0),
+  as in a transmission (`testcarrier::TuneSignal`). With HamDRM or SuperHAMDRM
+  it sends the three plain tones of EasyDRF.
+- The OFDM receiver finds no symbol timing on three carriers. The message has
+  its own reader, `testcarrier::TuneReader`, which gets all input samples:
+  - Each tone: a Hann window of 256 samples, one value in 32 samples.
+  - The middle tone, as a mean over 22 ms, is the phase reference. A frequency
+    error thus has no effect.
+  - The reader tries each symbol length of the modes and guard intervals, and
+    each timing. It takes the pair with the largest message part.
+  - It adds the copies of the message in 5.2 s, then looks for the Barker code
+    and the CRC. The first message needs the same result in two tries (0.4 s
+    apart).
+- The window shows the result in the TEST diagram, and the log has one line.
+  `ReceiverEvent::Tune`.
+- Test `test_tune`: modes A, B, E with four guard intervals, to 0 dB, with
+  9 Hz of frequency offset. The message comes 3 s after the start. Plain tones
+  and noise give no message.
+- **Filter on the message.** With sharp steps between the symbols, the message
+  had sidebands over the whole band. The message now goes through a Hann filter
+  of one symbol, so a step is smooth over a half symbol on each side. The
+  sidebands stay in about 75 Hz of each tone (mode B). The centre of a symbol
+  keeps its full value; the reader still gets all messages at 0 dB.
+- Not good: on a tune signal a FAC with errors can pass its CRC. The window
+  then shows "locked" and "waiting for the first group" for a short time.
 
 ## Open items
 

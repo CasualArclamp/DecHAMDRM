@@ -370,16 +370,25 @@ pub fn test_carriers(mode: crate::params::Mode) -> [i32; 2] {
     [i32::from(p[0].0), i32::from(p[2].0)]
 }
 
-/// The TUNE signal of SuperTEST: the three frequency pilots of the OFDM signal
-/// and nothing else, with the message on the first and the last one, as in a
-/// SuperTEST transmission.
+/// The three carriers of the TUNE signal, Hz above the DC carrier (the frequency
+/// pilots: the same frequencies in all modes, `tables::freq_pilots`).
+pub const TUNE_HZ: [Real; 3] = [375.0, 1125.0, 1500.0];
+
+/// The TUNE signal of SuperTEST: three continuous tones at the frequency pilots,
+/// with the message on the first and the last one. In each OFDM symbol period
+/// those two are multiplied by 1 + j·[`level`]·a, as in a SuperTEST transmission,
+/// but with smooth steps between the symbols, which keeps the sidebands near
+/// the tones.
 pub struct TuneSignal {
-    map: crate::cellmap::CellMap,
     message: [i8; MSG_SYMBOLS],
-    /// Number of the next OFDM symbol.
+    /// Samples in an OFDM symbol.
+    symbol_len: usize,
+    /// Number of the next OFDM symbol, and of the next sample.
     symbol: usize,
+    sample: usize,
+    /// The phases of the tones at sample 0.
+    phases: [Real; 3],
     dc_freq: Real,
-    phase: Real,
     gain: Real,
 }
 
@@ -393,56 +402,361 @@ impl TuneSignal {
         dc_freq: Real,
         rms: Real,
     ) -> Self {
+        use std::f64::consts::PI;
         let message = TestMessage {
             mode,
             depth,
             offset: 0,
         }
         .symbols();
-        // The power of the three cells: 1 + 1 + 2·level² ... of a real signal.
-        let power = 3.0 + 2.0 * level() * level();
+        let pilots = crate::tables::freq_pilots(layout.mode);
+        // The power of the three tones: 1 + 1 + 1 and the message part. The
+        // filter on the message takes a part of its power: the mean of a², with
+        // the steps of `push_symbol`.
+        let step = |x: Real| x - (2.0 * PI * x).sin() / (2.0 * PI);
+        let mut part = 0.0;
+        for n in 0..MSG_SYMBOLS {
+            let (a, after) = (
+                Real::from(message[n]),
+                Real::from(message[(n + 1) % MSG_SYMBOLS]),
+            );
+            // From the centre of symbol n to the centre of the next one.
+            for i in 0..64 {
+                let v = a + (after - a) * step((Real::from(i) + 0.5) / 64.0);
+                part += v * v / (64 * MSG_SYMBOLS) as Real;
+            }
+        }
+        let power = 3.0 + 2.0 * level() * level() * part;
         Self {
-            map: crate::cellmap::CellMap::new(layout),
             message,
+            symbol_len: layout.mode.symbol_len(),
             symbol: 0,
+            sample: 0,
+            phases: std::array::from_fn(|i| 2.0 * PI * Real::from(pilots[i].1) / 1024.0),
             dc_freq,
-            phase: 0.0,
             gain: rms * (2.0 / power).sqrt(),
         }
     }
 
-    /// Add one OFDM symbol (guard interval and useful part) to `out`.
+    /// Add one OFDM symbol period to `out`.
     pub fn push_symbol(&mut self, out: &mut Vec<f32>) {
-        use std::f64::consts::PI;
-        let mode = self.map.mode();
-        let (n, g) = (mode.fft_size() as i64, mode.guard_len() as i64);
-        let s = self.symbol % self.map.symbols_per_frame;
-        let a = Real::from(self.message[self.symbol % MSG_SYMBOLS]);
+        let at = |n: usize| Real::from(self.message[n % MSG_SYMBOLS]);
+        let (before, a, after) = (
+            at(self.symbol + MSG_SYMBOLS - 1),
+            at(self.symbol),
+            at(self.symbol + 1),
+        );
         self.symbol += 1;
-        let outer = test_carriers(mode);
-        let cells: Vec<(i32, Cplx)> = crate::tables::freq_pilots(mode)
-            .iter()
-            .map(|&(k, _)| {
-                let k = i32::from(k);
-                let p = self.map.pilot(s, (k - self.map.kmin) as usize);
-                let p = p / p.norm().max(1e-9);
-                let m = if outer.contains(&k) {
-                    Cplx::new(1.0, a * level())
-                } else {
-                    Cplx::new(1.0, 0.0)
-                };
-                (k, p * m)
-            })
-            .collect();
-        let w = 2.0 * PI * self.dc_freq / Real::from(crate::params::SAMPLE_RATE);
-        for i in -g..n {
-            let mut v = Cplx::new(0.0, 0.0);
-            for &(k, c) in &cells {
-                v += c * Cplx::from_polar(1.0, 2.0 * PI * Real::from(k) * i as Real / n as Real);
+        let rate = Real::from(crate::params::SAMPLE_RATE);
+        // The message goes through a Hann filter of one symbol: a sharp step
+        // between two symbols has sidebands over the whole band. The step is
+        // then x − sin(2πx)/2π over a half symbol on each side. The sidebands
+        // stay in ±2 symbol rates (75 Hz in mode B) of the tone; the centre of
+        // a symbol has the full value.
+        let half = self.symbol_len / 2;
+        let step = |x: Real| x - (2.0 * PI * x).sin() / (2.0 * PI);
+        for i in 0..self.symbol_len {
+            let a = if i < half {
+                before + (a - before) * step(0.5 + (i as Real + 0.5) / (2 * half) as Real)
+            } else if i >= self.symbol_len - half {
+                let x = (i + half - self.symbol_len) as Real + 0.5;
+                a + (after - a) * step(x / (2 * half) as Real)
+            } else {
+                a
+            };
+            let m = Cplx::new(1.0, a * level());
+            // The tones repeat after one second.
+            let t = (self.sample % crate::params::SAMPLE_RATE as usize) as Real / rate;
+            self.sample += 1;
+            let mut v = 0.0;
+            for (i, (f, p)) in TUNE_HZ.iter().zip(self.phases).enumerate() {
+                let tone = Cplx::from_polar(1.0, 2.0 * PI * (self.dc_freq + f) * t + p);
+                v += if i == 1 { tone.re } else { (tone * m).re };
             }
-            out.push((v * Cplx::from_polar(self.gain, self.phase)).re as f32);
-            self.phase = (self.phase + w) % (2.0 * PI);
+            out.push((self.gain * v) as f32);
         }
+    }
+}
+
+/// Samples between two values of the tune reader, and the length of its window.
+const TUNE_HOP: usize = 32;
+const TUNE_WINDOW: usize = 256;
+/// Values that the tune reader keeps: 5.2 s, three messages of the longest symbol.
+const TUNE_KEEP: usize = 7800;
+/// The phase reference is the mean of the middle tone over this number of
+/// values before and after.
+const TUNE_REF: usize = 16;
+/// Values at each end of a symbol that the reader does not use.
+const TUNE_EDGE: usize = 3;
+/// Values between two tries to read the message (0.4 s).
+const TUNE_EVERY: usize = 600;
+/// Tries without a message before the reader drops its state.
+const TUNE_MISSES: u32 = 4;
+
+/// Reads the SuperTEST message from a TUNE signal ([`TuneSignal`]), where the
+/// OFDM receiver finds no symbol timing.
+///
+/// - The middle tone has no message: it is the phase reference, so a frequency
+///   error has no effect.
+/// - The symbol length and the symbol timing are the pair for which the sums
+///   of the message part over the symbols are largest.
+/// - The message repeats, so its copies are added. The Barker code and the CRC
+///   find the message. The first message needs two tries with the same result.
+pub struct TuneReader {
+    /// The last [`TUNE_WINDOW`] samples.
+    recent: VecDeque<Cplx>,
+    /// The phase of the mixer that moves the DC carrier to 0 Hz.
+    phase: Real,
+    /// Samples taken in, and the tone tables (the tones repeat after 128 samples).
+    count: usize,
+    tones: [Vec<Cplx>; 3],
+    window: Vec<Real>,
+    /// The last values of the three tones, and the sum of the middle one.
+    z: VecDeque<[Cplx; 3]>,
+    mid: Cplx,
+    /// The outer tones against the middle tone, one value in [`TUNE_HOP`] samples.
+    y: VecDeque<[Cplx; 2]>,
+    since: usize,
+    /// The symbol lengths to try, in values of `y`.
+    lengths: Vec<Real>,
+    points: Vec<Cplx>,
+    /// The message of the last try.
+    candidate: Option<TestMessage>,
+    state: Option<TestState>,
+    misses: u32,
+}
+
+impl Default for TuneReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TuneReader {
+    pub fn new() -> Self {
+        use crate::params::{Guard, Mode, SAMPLE_RATE};
+        use std::f64::consts::PI;
+        let tones = TUNE_HZ.map(|f| {
+            (0..128)
+                .map(|i| Cplx::from_polar(1.0, -2.0 * PI * f * i as Real / Real::from(SAMPLE_RATE)))
+                .collect()
+        });
+        let mut lengths: Vec<usize> = Mode::ALL
+            .iter()
+            .flat_map(|m| Guard::ALL.iter().filter_map(|&g| m.with_guard(g)))
+            .map(Mode::symbol_len)
+            .collect();
+        lengths.sort_unstable();
+        lengths.dedup();
+        Self {
+            recent: VecDeque::new(),
+            phase: 0.0,
+            count: 0,
+            tones,
+            window: (0..TUNE_WINDOW)
+                .map(|i| 0.5 - 0.5 * (2.0 * PI * (i as Real + 0.5) / TUNE_WINDOW as Real).cos())
+                .collect(),
+            z: VecDeque::new(),
+            mid: Cplx::new(0.0, 0.0),
+            y: VecDeque::new(),
+            since: 0,
+            lengths: lengths
+                .into_iter()
+                .map(|l| l as Real / TUNE_HOP as Real)
+                .collect(),
+            points: Vec::new(),
+            candidate: None,
+            state: None,
+            misses: 0,
+        }
+    }
+
+    /// Forget the signal.
+    pub fn reset(&mut self) {
+        self.candidate = None;
+        self.recent.clear();
+        self.z.clear();
+        self.mid = Cplx::new(0.0, 0.0);
+        self.y.clear();
+        self.since = 0;
+        self.points.clear();
+        self.state = None;
+        self.misses = 0;
+    }
+
+    pub fn state(&self) -> Option<TestState> {
+        self.state
+    }
+
+    /// The message part of the last symbols, as [`TestCarrier::points`] gives it.
+    pub fn points(&self) -> &[Cplx] {
+        &self.points
+    }
+
+    /// Take in samples; the DC carrier is at about `dc_hz` (a few hertz of error
+    /// have no effect, and the value can change). `true` when the state changed.
+    pub fn push(&mut self, samples: &[Cplx], dc_hz: Real) -> bool {
+        let mut changed = false;
+        let w = 2.0 * PI * dc_hz / Real::from(crate::params::SAMPLE_RATE);
+        for &s in samples {
+            self.recent
+                .push_back(s * Cplx::from_polar(1.0, -self.phase));
+            self.phase = (self.phase + w) % (2.0 * PI);
+            if self.recent.len() > TUNE_WINDOW {
+                self.recent.pop_front();
+            }
+            self.count += 1;
+            if !self.count.is_multiple_of(TUNE_HOP) || self.recent.len() < TUNE_WINDOW {
+                continue;
+            }
+            let first = self.count - TUNE_WINDOW;
+            let mut z = [Cplx::new(0.0, 0.0); 3];
+            for (i, (&x, &w)) in self.recent.iter().zip(&self.window).enumerate() {
+                let x = x * w;
+                for (z, tone) in z.iter_mut().zip(&self.tones) {
+                    *z += x * tone[(first + i) % 128];
+                }
+            }
+            // The middle tone has no message: its mean over 33 values (22 ms) is
+            // the phase reference of the value in the centre.
+            self.z.push_back(z);
+            self.mid += z[1];
+            if self.z.len() > 2 * TUNE_REF + 1 {
+                self.mid -= self.z.pop_front().map_or(Cplx::new(0.0, 0.0), |z| z[1]);
+            }
+            if self.z.len() <= 2 * TUNE_REF {
+                continue;
+            }
+            let centre = self.z[TUNE_REF];
+            let reference = self.mid.conj();
+            self.y
+                .push_back([centre[0] * reference, centre[2] * reference]);
+            if self.y.len() > TUNE_KEEP {
+                self.y.pop_front();
+            }
+            self.since += 1;
+            if self.since >= TUNE_EVERY && self.y.len() >= TUNE_KEEP / 2 {
+                self.since = 0;
+                changed |= self.read();
+            }
+        }
+        changed
+    }
+
+    /// Try to read the message from the values kept.
+    fn read(&mut self) -> bool {
+        let before = self.state;
+        let found = self.find();
+        match found {
+            Some(message) => {
+                self.misses = 0;
+                let (good, expected) = match self.state {
+                    Some(s) if s.message == message => (s.good + 1, s.expected + 1),
+                    _ => (1, 1),
+                };
+                self.state = Some(TestState {
+                    message,
+                    good,
+                    expected,
+                    age_symbols: 0,
+                });
+            }
+            None => {
+                self.misses += 1;
+                if self.misses >= TUNE_MISSES {
+                    self.state = None;
+                    self.points.clear();
+                } else if let Some(s) = self.state.as_mut() {
+                    s.expected += 1;
+                }
+            }
+        }
+        self.state != before
+    }
+
+    fn find(&mut self) -> Option<TestMessage> {
+        let n = self.y.len();
+        // The mean of each tone against the middle one: the message has no mean.
+        let mut mean = [Cplx::new(0.0, 0.0); 2];
+        for y in &self.y {
+            mean[0] += y[0];
+            mean[1] += y[1];
+        }
+        let power = (mean[0].norm_sqr() + mean[1].norm_sqr()) / (n * n) as Real;
+        // Tones with a constant phase against the middle one only: then the
+        // mean is a large part of the values.
+        let total = self
+            .y
+            .iter()
+            .map(|y| y[0].norm_sqr() + y[1].norm_sqr())
+            .sum::<Real>()
+            / n as Real;
+        if power <= 0.1 * total {
+            return None;
+        }
+        // The two tones added: 1 + j·level·a. Sums from the start.
+        let mut sums = Vec::with_capacity(n + 1);
+        let mut acc = Cplx::new(0.0, 0.0);
+        sums.push(acc);
+        for y in &self.y {
+            acc += (y[0] * mean[0].conj() + y[1] * mean[1].conj()) / (power * n as Real);
+            sums.push(acc);
+        }
+        let symbol = |len: Real, start: usize, i: usize| -> Cplx {
+            // Not the ends: the window of a value there has a part of the
+            // symbol before or after.
+            let a = start + (i as Real * len).round() as usize + TUNE_EDGE;
+            let b = start + ((i + 1) as Real * len).round() as usize - TUNE_EDGE;
+            (sums[b] - sums[a]) / (b - a) as Real
+        };
+        // The symbol length and the timing with the largest message part.
+        let mut best = (0.0, 0.0, 0);
+        for &len in &self.lengths {
+            let count = (n as Real / len) as usize - 1;
+            for start in 0..len.ceil() as usize {
+                let m = (0..count)
+                    .map(|i| symbol(len, start, i).im.abs())
+                    .sum::<Real>()
+                    / count as Real;
+                if m > best.0 {
+                    best = (m, len, start);
+                }
+            }
+        }
+        let (strength, len, start) = best;
+        // The message part is `level` of the tone.
+        if !(0.4 * level()..2.0 * level()).contains(&strength) {
+            return None;
+        }
+        let count = (n as Real / len) as usize - 1;
+        let cells: Vec<Cplx> = (0..count).map(|i| symbol(len, start, i)).collect();
+        // The message repeats: add its copies, for each place where it can start.
+        let found = (0..MSG_SYMBOLS.min(count)).find_map(|p| {
+            let mut sum = [0.0; MSG_SYMBOLS];
+            for (i, c) in cells[p..].iter().enumerate() {
+                sum[i % MSG_SYMBOLS] += c.im;
+            }
+            let bits: Vec<u8> = (0..MSG_BITS)
+                .map(|j| u8::from(sum[2 * j] < sum[2 * j + 1]))
+                .collect();
+            match TestMessage::parse(&bits) {
+                (0, m) => m,
+                _ => None,
+            }
+        });
+        // The first message: the same one in two tries, one after the other.
+        let known = self.state.is_some_and(|s| Some(s.message) == found);
+        let again = found.is_some() && self.candidate == found;
+        self.candidate = found;
+        let found = found.filter(|_| known || again);
+        found?;
+        self.points = cells
+            .iter()
+            .rev()
+            .take(2 * MSG_SYMBOLS)
+            .map(|c| Cplx::new(c.im, c.re - 1.0) / level())
+            .collect();
+        found
     }
 }
 

@@ -666,58 +666,90 @@ fn test_carrier() {
     assert_eq!((good, sent, state, locks), (sent, sent, None, 0));
 }
 
-/// The TUNE of SuperTEST: three carriers with the message. Prints what a
-/// receiver makes of it.
+/// The TUNE of SuperTEST: three carriers with the message. The receiver reads
+/// the message for each symbol length, with noise and a frequency offset, and
+/// reads nothing from plain tones or from noise.
 #[test]
 fn test_tune() {
-    use hamdrm_core::testcarrier::TuneSignal;
-    let layout = Layout::new(Mode::B, Bandwidth::Wide);
-    let mut tune = TuneSignal::new(layout, 5, 2, 350.0, 0.1);
-    let mut audio: Vec<f32> = vec![0.0; 24_000];
-    while audio.len() < 20 * SAMPLE_RATE as usize {
-        tune.push_symbol(&mut audio);
-    }
-    // The level is as asked for.
-    let rms = (audio[24_000..]
-        .iter()
-        .map(|&v| f64::from(v).powi(2))
-        .sum::<f64>()
-        / (audio.len() - 24_000) as f64)
-        .sqrt();
-    assert!((rms - 0.1).abs() < 0.002, "rms {rms}");
-    // The OFDM receiver finds no symbol timing on three carriers, so read the
-    // message with the timing known: the cells of each symbol into the message
-    // reader of the receiver.
-    let map = hamdrm_core::cellmap::CellMap::new(layout);
-    let (n, g) = (Mode::B.fft_size(), Mode::B.guard_len());
-    let mut reader = hamdrm_core::testcarrier::TestCarrier::new(&map);
-    let mut messages = Vec::new();
-    let w = 2.0 * std::f64::consts::PI / f64::from(SAMPLE_RATE);
-    for (i, sym) in audio[24_000..].chunks_exact(n + g).enumerate() {
-        let t0 = 24_000 + i * (n + g) + g;
-        let mut cells: Vec<Cplx> = (0..map.num_carriers)
-            .map(|c| {
-                let f = 350.0 + f64::from(map.kmin + c as i32) * f64::from(SAMPLE_RATE) / n as f64;
-                sym[g..]
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &v)| {
-                        Cplx::from_polar(2.0 * f64::from(v), -w * f * (t0 - 24_000 + j) as f64)
-                    })
-                    .sum::<Cplx>()
-                    / n as f64
-            })
-            .collect();
-        messages.extend(reader.process(&mut cells, 0));
-    }
-    eprintln!("{} messages: {:?}", messages.len(), messages.first());
-    // 20 s = 12 messages of 1.6 s; the reader needs the first ones for its lock.
-    assert!(messages.len() >= 9, "{}", messages.len());
-    assert!(
-        messages
+    use hamdrm_core::rx::{Receiver, ReceiverEvent};
+    use hamdrm_core::testcarrier::{TestMessage, TuneSignal};
+    let run = |audio: Vec<f32>| -> (Vec<TestMessage>, bool, usize) {
+        let mut rx = Receiver::new(ReceiverConfig::default());
+        let mut messages = Vec::new();
+        let mut first = 0;
+        for (i, chunk) in audio.chunks(4800).enumerate() {
+            for ev in rx.push(chunk) {
+                if let ReceiverEvent::Tune { message } = ev {
+                    if messages.is_empty() {
+                        first = i;
+                    }
+                    messages.push(message);
+                }
+            }
+        }
+        let vis = rx.visuals().chain;
+        (
+            messages,
+            vis.test_state.is_some() && vis.test.len() >= 60,
+            first,
+        )
+    };
+    let mut rng = Rng::new(11);
+    for (mode, guard, dc, snr) in [
+        (Mode::B, Guard::Standard, 350.0, None),
+        (Mode::B, Guard::Sixteenth, 357.0, Some(6.0)),
+        (Mode::B, Guard::Eighth, 341.0, Some(0.0)),
+        (Mode::A, Guard::Standard, 350.0, Some(0.0)),
+        (Mode::E, Guard::Standard, 350.0, Some(3.0)),
+        (Mode::E, Guard::Quarter, 350.0, None),
+    ] {
+        let layout = Layout::new(mode.with_guard(guard).unwrap(), Bandwidth::Wide);
+        let mut tune = TuneSignal::new(layout, 5, 2, dc, 0.1);
+        let mut audio: Vec<f32> = vec![0.0; 24_000];
+        while audio.len() < 20 * SAMPLE_RATE as usize {
+            tune.push_symbol(&mut audio);
+        }
+        // The level is as asked for.
+        let rms = (audio[24_000..]
             .iter()
-            .all(|m| (m.mode, m.depth, m.offset) == (5, 2, 0))
+            .map(|&v| f64::from(v).powi(2))
+            .sum::<f64>()
+            / (audio.len() - 24_000) as f64)
+            .sqrt();
+        assert!((rms - 0.1).abs() < 0.002, "rms {rms}");
+        let (messages, shown, first) = run(impair(audio, snr, 11, None, &mut rng));
+        eprintln!(
+            "{mode:?} {guard:?} dc {dc} snr {snr:?}: {} at {:.1} s, shown {shown}",
+            messages.len(),
+            first as f64 / 10.0
+        );
+        assert_eq!(messages.len(), 1, "{mode:?} {guard:?}");
+        assert_eq!(
+            (messages[0].mode, messages[0].depth, messages[0].offset),
+            (5, 2, 0)
+        );
+        assert!(shown);
+    }
+    // Three plain tones (the TUNE of EasyDRF), and noise: no message.
+    let tones: Vec<f32> = (0..20 * SAMPLE_RATE as usize)
+        .map(|i| {
+            let t = i as f64 / f64::from(SAMPLE_RATE);
+            [725.0, 1475.0, 1850.0]
+                .iter()
+                .map(|f| (2.0 * std::f64::consts::PI * f * t).sin() * 0.08)
+                .sum::<f64>() as f32
+        })
+        .collect();
+    assert!(
+        run(impair(tones.clone(), Some(3.0), 11, None, &mut rng))
+            .0
+            .is_empty()
     );
+    assert!(run(tones).0.is_empty());
+    let noise: Vec<f32> = (0..20 * SAMPLE_RATE as usize)
+        .map(|_| (rng.gaussian() * 0.1) as f32)
+        .collect();
+    assert!(run(noise).0.is_empty());
 }
 
 /// SuperTEST against the SNR: `TEST_MODES`, `TEST_SNR`, `TEST_CHANNELS` (awgn, good,

@@ -1349,6 +1349,14 @@ impl Worker {
             self.rx_event(ev);
         }
         for ev in self.sup.push(&block) {
+            if let SuperEvent::Rx(ReceiverEvent::Tune { message }) = &ev {
+                let m = usize::from(message.mode);
+                self.log(format!(
+                    "SuperTEST message on the carriers: Super {m}{}, interleave {}",
+                    LADDER.get(m).map_or(String::new(), |l| format!(" ({l})")),
+                    DEPTHS[usize::from(message.depth & 3)]
+                ));
+            }
             // A FAC or a SuperTEST message names a SuperHAMDRM mode before the
             // first group decodes: show that receiver from then on, and not the
             // HamDRM one (it reads "4-QAM" from the FAC and decodes nothing).
