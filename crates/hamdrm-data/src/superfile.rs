@@ -12,6 +12,7 @@
 //!
 //! This layer replaces the MOT segments, the RS file code and the BSR of HamDRM.
 
+use crate::compress::{self, Method};
 use crate::crc16;
 use crate::fountain::{Decoder, Encoder, MAX_SYMBOLS};
 
@@ -21,6 +22,10 @@ pub const BLOCK_OVERHEAD: usize = 9;
 pub const UNIT: usize = 125;
 /// The largest object: [`MAX_SYMBOLS`] symbols of three units.
 pub const MAX_OBJECT: usize = 3 * UNIT * MAX_SYMBOLS;
+
+/// The second byte of a compressed object ([`SuperFile::to_object`]); the first
+/// one is 0.
+const PACKED_MARK: u8 = 0xC5;
 
 const KIND_SYMBOL: u8 = 1;
 const KIND_REQUEST: u8 = 2;
@@ -46,9 +51,43 @@ pub struct SuperFile {
 }
 
 impl SuperFile {
-    /// The object that the fountain code carries: name length (1 byte), name
-    /// (UTF-8, 255 bytes at most), file bytes, CRC-32 of all of that.
+    /// The object that the fountain code carries, in the shorter of its two
+    /// forms.
+    ///
+    /// - Plain: name length (1 byte), name (UTF-8, 255 bytes at most), file
+    ///   bytes, CRC-32 of all of that.
+    /// - Compressed: 0, [`PACKED_MARK`], the method (3 bytes,
+    ///   `compress::Method::to_bytes`), the length of the file (4 bytes, big
+    ///   endian), name length, name, the compressed bytes, CRC-32 of all of
+    ///   that. LZMA2 or PPMd, whichever is smallest (`compress::best`).
+    ///
+    /// A file that does not get smaller (JPEG, JPEG 2000, ZIP) stays plain.
     pub fn to_object(&self) -> Vec<u8> {
+        self.to_object_with().0
+    }
+
+    /// [`Self::to_object`], and the compression method if there is one.
+    pub fn to_object_with(&self) -> (Vec<u8>, Option<Method>) {
+        let plain = self.plain_object();
+        if let Some((m, packed)) = compress::best(&self.data) {
+            let name = &plain[1..1 + usize::from(plain[0])];
+            let mut o = Vec::with_capacity(packed.len() + name.len() + 14);
+            o.extend_from_slice(&[0, PACKED_MARK]);
+            o.extend_from_slice(&m.to_bytes());
+            o.extend_from_slice(&(self.data.len() as u32).to_be_bytes());
+            o.push(name.len() as u8);
+            o.extend_from_slice(name);
+            o.extend_from_slice(&packed);
+            let crc = crc32(&o);
+            o.extend_from_slice(&crc.to_be_bytes());
+            if o.len() < plain.len() {
+                return (o, Some(m));
+            }
+        }
+        (plain, None)
+    }
+
+    fn plain_object(&self) -> Vec<u8> {
         let mut name = self.name.as_str();
         while name.len() > 255 {
             let mut cut = 255;
@@ -72,11 +111,32 @@ impl SuperFile {
         if crc32(&o[..n]).to_be_bytes() != o[n..] {
             return None;
         }
+        if let Some(f) = Self::from_packed(&o[..n]) {
+            return Some(f);
+        }
         let name_len = usize::from(*o.first()?);
         let name = std::str::from_utf8(o.get(1..1 + name_len)?).ok()?;
         Some(Self {
             name: name.to_string(),
             data: o.get(1 + name_len..n)?.to_vec(),
+        })
+    }
+}
+
+impl SuperFile {
+    /// A compressed object without its CRC. `None` if it is not one (a plain
+    /// file with no name can start with the same two bytes).
+    fn from_packed(o: &[u8]) -> Option<Self> {
+        if o.get(..2)? != [0, PACKED_MARK] {
+            return None;
+        }
+        let method = Method::from_bytes(o.get(2..5)?.try_into().ok()?)?;
+        let len = u32::from_be_bytes(o.get(5..9)?.try_into().ok()?) as usize;
+        let name_len = usize::from(*o.get(9)?);
+        let name = std::str::from_utf8(o.get(10..10 + name_len)?).ok()?;
+        Some(Self {
+            name: name.to_string(),
+            data: compress::expand(method, o.get(10 + name_len..)?, len)?,
         })
     }
 }
@@ -182,13 +242,14 @@ pub struct FileSender {
     id: u8,
     object_len: usize,
     next: u16,
+    method: Option<Method>,
 }
 
 impl FileSender {
     /// `id` tells this transfer from the one before. `None` if the file is too
     /// large ([`MAX_OBJECT`] bytes).
     pub fn new(file: &SuperFile, id: u8) -> Option<Self> {
-        let object = file.to_object();
+        let (object, method) = file.to_object_with();
         if object.len() > MAX_OBJECT {
             return None;
         }
@@ -198,7 +259,14 @@ impl FileSender {
             id,
             object_len: object.len(),
             next: 0,
+            method,
         })
+    }
+
+    /// The compression method of the file, if it is compressed, and the
+    /// length of the object that goes on the air.
+    pub fn packed(&self) -> (Option<Method>, usize) {
+        (self.method, self.object_len)
     }
 
     /// Source symbols of the file: the receiver needs this number of symbols.
@@ -391,6 +459,51 @@ mod tests {
     #[test]
     fn crc32_check_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn text_goes_compressed_and_comes_back() {
+        let text: String = (0..400)
+            .map(|i| {
+                format!(
+                    "<tr><td>VK{}ABC</td><td>7.0{:02}</td></tr>
+",
+                    i % 10,
+                    i % 97
+                )
+            })
+            .collect();
+        let f = SuperFile {
+            name: "log.html".into(),
+            data: text.into_bytes(),
+        };
+        let (o, method) = f.to_object_with();
+        assert!(method.is_some());
+        assert!(
+            o.len() * 4 < f.data.len(),
+            "{} of {}",
+            o.len(),
+            f.data.len()
+        );
+        assert_eq!(SuperFile::from_object(&o), Some(f.clone()));
+        // Through the fountain code.
+        let mut tx = FileSender::new(&f, 1).unwrap();
+        assert_eq!(tx.packed(), (method, o.len()));
+        let mut rx = FileReceiver::new();
+        let mut got = None;
+        for _ in 0..200 {
+            if let Some(FileEvent::Done(g)) = rx.push(Some(&tx.next_block(384))) {
+                got = Some(g);
+                break;
+            }
+        }
+        assert_eq!(got, Some(f));
+        // A plain file with no name that starts with the mark stays a plain file.
+        let odd = SuperFile {
+            name: String::new(),
+            data: vec![PACKED_MARK, 1, 20, 0, 0, 0, 0, 9, 0, 1, 2, 3],
+        };
+        assert_eq!(SuperFile::from_object(&odd.to_object()), Some(odd));
     }
 
     #[test]
