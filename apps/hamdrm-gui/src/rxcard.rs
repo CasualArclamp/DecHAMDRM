@@ -80,6 +80,8 @@ pub struct Super<'a> {
     /// Of the newest 12 blocks: good and lost.
     pub good: usize,
     pub lost: usize,
+    /// SNR of the data cells of the last group, from its header cells, dB.
+    pub cell_snr_db: Option<f64>,
 }
 
 pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
@@ -166,11 +168,28 @@ pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
         )),
         None => cfg.as_ref().map(needed_snr),
     };
-    let margin = need
+    let mut margin = need
         .zip(st.snr_db)
         .filter(|_| locked)
         .map(|((n, _), s)| s - n);
-    let mcol = margin_colour(margin);
+    // SuperHAMDRM: the SNR above is from the FAC cells, which are all in the low
+    // part of the band. A path that is bad higher up (a 4 kHz signal through a
+    // narrow path) has a good FAC and bad data. The header cells of a group are
+    // spread over all data cells: their SNR, less the threshold for the level of
+    // one carrier, is the margin if it is the smaller one.
+    if let Some(s) = &x.sup
+        && let Some(cell) = s.cell_snr_db
+    {
+        let m = cell - hamdrm_engine::THRESHOLD_DB[s.mode];
+        margin = margin.map(|v| v.min(m));
+    }
+    // No good block in the newest ones: not green, whatever the SNR says.
+    let no_data = x.sup.as_ref().is_some_and(|s| s.lost > 0 && s.good == 0);
+    let mcol = if no_data && locked {
+        BAD
+    } else {
+        margin_colour(margin)
+    };
     ui.horizontal(|ui| {
         let name = match &x.sup {
             Some(s) => Some(hamdrm_engine::LADDER[s.mode].to_string()),
@@ -203,7 +222,7 @@ pub fn show(ui: &mut Ui, st: &RxStatus, x: &Extra) {
     .on_hover_text(
         "The MSC constellation and protection level from the FAC. Margin: the measured \
          SNR less the SNR this mode needs for 99 % of frames over a steady channel. \
-         Below 0 dB frames fail; within 1 dB a fade drops them.",
+         Below 0 dB frames fail; within 1 dB a fade drops them. SuperHAMDRM: the          smaller of this and the margin of the data cells of the last group; red          when no block of the newest ones is good.",
     );
 
     // ---- the SNR bar on a fixed 0–35 dB scale, ticked at the SNR needed

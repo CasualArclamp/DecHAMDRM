@@ -389,6 +389,7 @@ impl App {
                     // The newest 12 blocks: the health now, not the lead-in.
                     good: v.blocks.iter().rev().take(12).filter(|b| **b).count(),
                     lost: v.blocks.iter().rev().take(12).filter(|b| !**b).count(),
+                    cell_snr_db: (!v.snr_db.is_nan()).then_some(v.snr_db),
                 }),
             },
         );
