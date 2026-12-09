@@ -1085,10 +1085,15 @@ impl App {
         };
         let (text, fill) = if busy {
             ("■  STOP", Color32::from_rgb(235, 40, 40))
-        } else if ready {
-            ("TX", Color32::from_rgb(170, 24, 24))
         } else {
-            ("TX", Color32::from_rgb(70, 30, 30))
+            (
+                if voice { "TALK" } else { "SEND" },
+                if ready {
+                    Color32::from_rgb(170, 24, 24)
+                } else {
+                    Color32::from_rgb(70, 30, 30)
+                },
+            )
         };
         let size = [ui.available_width(), 46.0];
         let tx = ui
@@ -1946,6 +1951,7 @@ fn main() -> eframe::Result {
     let mut jp2_quality: Option<u32> = None;
     let (mut tx_qam, mut tx_prot): (Option<String>, Option<u8>) = (None, None);
     let mut tx_super: Option<usize> = None;
+    let mut tx_voice = false;
     let mut queue: Vec<PathBuf> = Vec::new();
     let mut hybrid_fetch = false;
     let (mut file, mut speed, mut out_dir, mut shot_path, mut after) =
@@ -1969,6 +1975,8 @@ fn main() -> eframe::Result {
             "--super" => tx_super = args.next().and_then(|v| v.parse().ok()),
             // Put this file into the transmit queue (for a screenshot).
             "--queue" => queue.extend(args.next().map(PathBuf::from)),
+            // Set the TX switch to Voice, with LPC-10 (for a screenshot).
+            "--tx-voice" => tx_voice = true,
             "--hybrid-fetch" => hybrid_fetch = true,
             "--iq" => iq = true,
             // Live I/Q from this stereo input device (also in unattended runs).
@@ -1995,6 +2003,10 @@ fn main() -> eframe::Result {
         _ => {}
     }
     prefs.hybrid_fetch |= hybrid_fetch;
+    if tx_voice {
+        prefs.tx_voice = true;
+        prefs.voice = VoiceKind::Lpc10;
+    }
     if let Some(m) = tx_super {
         prefs.super_on = true;
         prefs.super_mode = m.min(LADDER.len() - 1);

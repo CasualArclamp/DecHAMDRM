@@ -861,7 +861,8 @@ format of all SuperHAMDRM modes. The loop passes in modes 3, 10 and 11.
 
 **The TX button.** The window has a large red TX button below the voice card, and
 the switch *TX sends: Files / Voice* (preference `tx_source`). TX sends the file
-queue or starts the voice; during a transmission the button is STOP.
+queue or starts the voice. The button says SEND or TALK as the switch is set; during a
+transmission it says STOP.
 
 Not checked: fading channels, and a real transmitter. The gain is real only if the
 operator sets the drive by the peak (ALC at its start). The audio path of the
