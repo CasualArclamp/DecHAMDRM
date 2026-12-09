@@ -1747,6 +1747,9 @@ impl Worker {
         v.diversity = diversity;
         v.chain = vis.chain;
         // The trace comes from the waterfall's high-resolution FFT (2.9 Hz bins).
+        for r in &self.new_rows {
+            self.wf.average(r);
+        }
         v.spectrum_db = self.wf.spectrum_db();
         v.spectrum_bin_hz = waterfall::BIN_HZ;
         v.signal_band_hz = vis.signal_band_hz;
