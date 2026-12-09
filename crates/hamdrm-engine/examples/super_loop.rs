@@ -92,6 +92,10 @@ fn main() {
         guard,
         extra_pct: 0,
         clip: std::env::var("NO_CLIP").is_err(),
+        depth: std::env::var("LOOP_DEPTH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1),
     };
 
     ea.send(Command::SendSuperFiles(vec![file], s.clone(), sup));

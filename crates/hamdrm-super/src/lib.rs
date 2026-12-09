@@ -19,7 +19,7 @@ pub mod frame;
 pub mod map;
 
 pub use codec::{Decoded, Decoder, Encoder};
-pub use frame::{GroupDecoder, GroupEncoder, GroupLayout, GroupResult};
+pub use frame::{DEPTHS, GroupDecoder, GroupEncoder, GroupLayout, GroupResult};
 pub use map::Constellation;
 
 use decsat_core::{CodeRate, FecFrame};

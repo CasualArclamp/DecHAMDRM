@@ -14,7 +14,7 @@ pub use decdsss_rig::{
 pub use hamdrm_core::params::{Bandwidth, Guard, Interleave, Layout, Mode, MscConfig, Qam};
 pub use hamdrm_core::rx::{ChainVisuals, PdsAxis, ReceiverConfig, RxState, RxStatus};
 pub use hamdrm_data::bsr::BsrRequest;
-pub use hamdrm_super::{LADDER, THRESHOLD_DB};
+pub use hamdrm_super::{DEPTHS, LADDER, THRESHOLD_DB};
 pub use tx::{SuperSettings, TxSettings};
 
 use decdsss_audio::{InputOptions, InputStream, OutputOptions, OutputStream};
@@ -211,6 +211,8 @@ pub const SUPER_BLOCKS_SHOWN: usize = 240;
 pub struct SuperView {
     /// The mode of the last group (index in [`LADDER`]).
     pub mode: usize,
+    /// The interleaver depth of the signal, groups.
+    pub depth: usize,
     /// The OFDM mode (numerology and guard interval) of the signal.
     pub ofdm: Mode,
     /// SNR of the cells of the last group, from its header, dB.
@@ -947,6 +949,8 @@ impl Worker {
             guard: v.ofdm.guard(),
             extra_pct: 0,
             clip: true,
+            // A request is short: no interleaver over groups.
+            depth: 1,
         };
         let mut s = s.clone();
         s.msc.layout = Layout::new(v.ofdm, s.msc.layout.bandwidth);
@@ -1001,6 +1005,7 @@ impl Worker {
         }
         self.sup_view = Some(SuperView {
             mode: g.mode,
+            depth: g.depth,
             ofdm,
             snr_db: g.snr_db,
             last: Instant::now(),
@@ -1862,7 +1867,7 @@ pub fn super_estimate(
     let (block, _) = sup.block(s)?;
     let k = (size + name_len + 5).div_ceil(block - superfile::BLOCK_OVERHEAD);
     let blocks = k + (k * sup.extra_pct as usize).div_ceil(100);
-    let secs = sup.groups_for(s, blocks) as f64 * sup.group_seconds(s)?;
+    let secs = (sup.groups_for(s, blocks) + sup.depth - 1) as f64 * sup.group_seconds(s)?;
     Some((k, secs + s.msc.layout.mode.frame_seconds()))
 }
 

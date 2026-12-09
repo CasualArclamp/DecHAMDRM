@@ -52,6 +52,8 @@ pub struct SuperSettings {
     pub extra_pct: u32,
     /// Peak reduction (`hamdrm_core::tx::super_clip`).
     pub clip: bool,
+    /// Interleaver over this number of groups (one of `hamdrm_super::DEPTHS`).
+    pub depth: usize,
 }
 
 impl Default for SuperSettings {
@@ -61,6 +63,7 @@ impl Default for SuperSettings {
             guard: Guard::Standard,
             extra_pct: 20,
             clip: true,
+            depth: 1,
         }
     }
 }
@@ -256,11 +259,13 @@ impl TxJob {
         sup: &SuperSettings,
     ) -> Option<Self> {
         let layout = sup.layout(s);
-        let mut tx = SuperTransmitter::with_level(layout, sup.mode, &s.call, s.dc_freq, s.rms)?;
+        let mut tx =
+            SuperTransmitter::with_depth(layout, sup.mode, &s.call, s.dc_freq, s.rms, sup.depth)?;
         if !sup.clip {
             tx.transmitter().set_clip(None);
         }
-        let groups: usize = sources.iter().map(|q| q.1).sum();
+        // The interleaver ends a transmission with depth − 1 groups.
+        let groups = sources.iter().map(|q| q.1).sum::<usize>() + sup.depth - 1;
         let group = tx.layout().frames * layout.mode.frame_samples();
         let total = groups * group + layout.mode.frame_samples();
         Some(Self::new(
@@ -521,6 +526,7 @@ mod tests {
             guard: Guard::Eighth,
             extra_pct: 25,
             clip: true,
+            depth: 2,
         };
         assert_eq!(sup.layout(&s).mode.guard(), Guard::Eighth);
         let (block, per) = sup.block(&s).unwrap();

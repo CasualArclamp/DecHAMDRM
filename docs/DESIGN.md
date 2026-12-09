@@ -407,6 +407,7 @@ This replaces the plan in *Better-FEC modes* above.
    code*). The request has a format, but no program sends it yet (step 10).
 8. [ ] Narrow and wide layouts.
 9. [ ] The diversity receiver takes the new modes.
+12. [x] Cell interleaver over groups (see *Interleaver over groups*).
 10. [~] Window: done (see *The window*). Open: command line, interop check that
     EasyDRF ignores the new modes.
 
@@ -421,8 +422,8 @@ dependency on tag v1.9.0). The decoder stops when all checks are good: a clean b
 uses 0 iterations, and only a bad block uses the limit.
 
 One block is 16 200 BPSK cells, 8 100 QPSK cells, 4 050 16-QAM cells or 2 700 64-QAM
-cells. Mode B at 2.5 kHz has 872 MSC cells in a frame of 400 ms, so a QPSK block is
-9.3 frames (3.7 s). This is in line with the long interleaver.
+cells. Mode B at 2.5 kHz has 530 MSC cells in a frame of 400 ms, so a QPSK block is
+15.3 frames (6.1 s). This is in line with the long interleaver.
 
 Measure: `cargo run --release -p hamdrm-super --example sweep -- awgn|fading [blocks]`.
 
@@ -473,22 +474,22 @@ BPSK 1/4 decodes at -5.25 dB and QPSK 1/4 at -2.25 dB in this fading.
 
 | Mode | Code | Bits/cell | Bytes in a group | Group (mode B, 2.5 kHz) |
 |---|---|---|---|---|
-| 0 | BPSK 1/4 | 0.19 | 384 | 19 frames, 7.6 s |
-| 1 | QPSK 1/4 | 0.38 | 384 | 10 frames, 4 s |
-| 2 | QPSK 1/3 | 0.65 | 654 | 10 frames |
-| 3 | QPSK 1/2 | 0.87 | 879 | 10 frames |
-| 4 | QPSK 3/5 | 1.18 | 1194 | 10 frames |
-| 5 | QPSK 2/3 | 1.31 | 1329 | 10 frames |
-| 6 | 16-QAM 1/2 | 1.74 | 1758 | 10 frames |
-| 7 | 16-QAM 3/5 | 2.36 | 2388 | 10 frames |
-| 8 | 16-QAM 3/4 | 2.89 | 2928 | 10 frames |
-| 9 | 64-QAM 3/5 | 3.54 | 3582 | 10 frames |
-| 10 | 64-QAM 3/4 | 4.34 | 4392 | 10 frames |
-| 11 | 64-QAM 5/6 | 4.87 | 4932 | 10 frames |
+| 0 | BPSK 1/4 | 0.19 | 384 | 31 frames, 12.4 s |
+| 1 | QPSK 1/4 | 0.38 | 384 | 16 frames, 6.4 s |
+| 2 | QPSK 1/3 | 0.65 | 654 | 16 frames |
+| 3 | QPSK 1/2 | 0.87 | 879 | 16 frames |
+| 4 | QPSK 3/5 | 1.18 | 1194 | 16 frames |
+| 5 | QPSK 2/3 | 1.31 | 1329 | 16 frames |
+| 6 | 16-QAM 1/2 | 1.74 | 1758 | 16 frames |
+| 7 | 16-QAM 3/5 | 2.36 | 2388 | 16 frames |
+| 8 | 16-QAM 3/4 | 2.89 | 2928 | 16 frames |
+| 9 | 64-QAM 3/5 | 3.54 | 3582 | 16 frames |
+| 10 | 64-QAM 3/4 | 4.34 | 4392 | 16 frames |
+| 11 | 64-QAM 5/6 | 4.87 | 4932 | 16 frames |
 
 A **group** is a whole number of OFDM frames. It holds 8 100 data cells (16 200 for
 BPSK): one BPSK or QPSK block, two 16-QAM blocks or three 64-QAM blocks. All other
-cells of the group are header cells (620 of 8 720 in mode B at 2.5 kHz, 7 %).
+cells of the group are header cells (380 of 8 480 in mode B at 2.5 kHz, 4 %).
 
 - The data cells go through an interleaver over the whole group (cell i to slot
   a·i mod D, a near D/φ). A lost frame is erasures in all blocks of the group.
@@ -750,7 +751,7 @@ each side):
 - A real second pass has decisions in place of true cells and gains less. It also
   needs the soft output of the LDPC decoder, which `decsat-fec` does not give out.
 - So the loss against the cell-fading limit in *Fading tests* is not the channel
-  estimate. It is the limited length of a group: a fade is a large part of the 4 s.
+  estimate. It is the limited length of a group: a fade is a large part of the 6.4 s.
   The fountain code helps there. A cell interleaver over more than one group is a
   second way, and is not done.
 
@@ -868,6 +869,57 @@ Not checked: fading channels, and a real transmitter. The gain is real only if t
 operator sets the drive by the peak (ALC at its start). The audio path of the
 radio must not change the phase response much: a steep audio filter makes the
 peaks grow again in part.
+
+### Interleaver over groups (step 12, 2026-12-09)
+
+A group is 6.4 s in mode B at 2.5 kHz (12.4 s for BPSK), and a slow fade takes a
+large part of it. With a depth of D groups the data cells go through a
+convolutional interleaver, as the long interleaver of DRM does over frames (ES 201
+980 §7.6): the data cell in slot s of a group goes on the air s mod D groups later.
+
+- The cells of one code block are spread evenly over D groups.
+- The 2 spare bits of the group header name the depth: 1 (off), 2, 4 or 8 groups.
+  The receiver follows the header; there is no setting.
+- The header cells are not delayed, so the lock and the noise figure of each group
+  work as before. Each cell keeps the noise figure of the group that it was in on
+  the air.
+- A transmission ends with D − 1 groups without data. The receiver gives the
+  first blocks D − 1 groups after the lock.
+- A group that is lost as a whole is a step of the interleaver too: its cells are
+  erasures.
+- A request is sent with depth 1, because it is short.
+
+Measured with `SUPER_DEPTH=D` and `fading_sweep` (mode B, 2.5 kHz, HamDRM guard,
+100 groups; good blocks in percent):
+
+| Channel, mode | SNR | D = 1 | D = 2 | D = 4 | D = 8 |
+|---|---|---|---|---|---|
+| good, 1 (QPSK 1/4) | 1 dB | 79 | 84 | 93 | 96 |
+| | 2 dB | 85 | 94 | 97 | 100 |
+| | 4 dB | 98 | 100 | 100 | 100 |
+| good, 3 (QPSK 1/2) | 5 dB | 75 | 82 | 86 | 88 |
+| | 7 dB | 94 | 95 | 98 | 100 |
+| good, 6 (16-QAM 1/2) | 11 dB | 83 | 89 | 96 | 99.5 |
+| | 13 dB | 96 | 99 | 100 | 100 |
+| good, 10 (64-QAM 3/4) | 20 dB | 74 | 83 | 89 | 93 |
+| | 22 dB | 94 | 98 | 100 | 100 |
+| | 24 dB | 98 | 100 | 100 | 100 |
+| poor, 3 | 3 dB | 33 | 37 | 23 | 8 |
+| | 5 dB | 95 | 100 | 100 | 100 |
+| poor, 6 | 9 dB | 63 | 65 | 77 | 81 |
+| | 11 dB | 98.5 | 100 | 100 | 100 |
+
+The SNR for all blocks good goes down by 2 to 4 dB on the good channel (slow
+fading) with D = 4 and by 1 to 2 dB on the poor channel. Below the threshold of
+the code a deep interleaver gives fewer blocks (poor, mode 3, 3 dB): without it
+some groups come in a good moment. The fountain code makes use of such blocks, so
+for a signal below the threshold, depth 1 and more repair blocks can be better.
+
+The window has *Interleave: off / 13 s / 26 s / 51 s* (the span for the mode and
+layout); the default is 4 groups (preference `super_depth`). The cable loop passes
+with mode 3 depth 4, mode 10 depth 2 and mode 0 depth 2.
+
+Not checked: a radio path, and the moderate channel with fine SNR steps.
 
 ## Open items
 

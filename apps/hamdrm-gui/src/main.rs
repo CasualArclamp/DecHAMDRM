@@ -137,6 +137,7 @@ impl App {
             guard: self.prefs.super_guard,
             extra_pct: self.prefs.super_extra,
             clip: self.prefs.super_clip,
+            depth: self.prefs.super_depth,
         }
     }
 
@@ -670,6 +671,27 @@ impl App {
         );
         ui.add(egui::Slider::new(&mut self.prefs.super_extra, 0..=100).suffix(" %"));
         ui.end_row();
+        ui.label("Interleave").on_hover_text(
+            "Spreads each code block over this time, so a slow fade does not take a \
+             whole block. On a slow HF path 16 s gives 2 to 4 dB. Each transmission \
+             is longer by this time less one group, and the receiver shows a block \
+             that much later.",
+        );
+        ui.horizontal(|ui| {
+            let group = self
+                .super_settings()
+                .group_seconds(&self.settings())
+                .unwrap_or(4.0);
+            for d in hamdrm_engine::DEPTHS {
+                let text = if d == 1 {
+                    "off".to_string()
+                } else {
+                    format!("{:.0} s", d as f64 * group)
+                };
+                ui.selectable_value(&mut self.prefs.super_depth, d, text);
+            }
+        });
+        ui.end_row();
         ui.label("Peaks");
         ui.checkbox(&mut self.prefs.super_clip, "reduce")
             .on_hover_text(
@@ -777,8 +799,15 @@ impl App {
         let (n, d) = v.ofdm.guard_ratio();
         ui.label(
             RichText::new(format!(
-                "Super {} · {} · guard {n}/{d} · {:.1} dB",
-                v.mode, LADDER[v.mode], v.snr_db
+                "Super {} · {} · guard {n}/{d}{} · {:.1} dB",
+                v.mode,
+                LADDER[v.mode],
+                if v.depth > 1 {
+                    format!(" · interleave {}", v.depth)
+                } else {
+                    String::new()
+                },
+                v.snr_db
             ))
             .color(if fresh { GOOD } else { DIM }),
         );

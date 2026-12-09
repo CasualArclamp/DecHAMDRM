@@ -329,6 +329,20 @@ impl SuperTransmitter {
         dc_freq: Real,
         rms: Real,
     ) -> Option<Self> {
+        Self::with_depth(layout, mode, label, dc_freq, rms, 1)
+    }
+
+    /// As [`Self::with_level`], with an interleaver over `depth` groups (one of
+    /// `hamdrm_super::DEPTHS`). [`Self::push_tail`] then sends `depth − 1` more
+    /// groups.
+    pub fn with_depth(
+        layout: crate::params::Layout,
+        mode: usize,
+        label: &str,
+        dc_freq: Real,
+        rms: Real,
+        depth: usize,
+    ) -> Option<Self> {
         // What the FAC says to legacy receivers: 4-QAM data, short interleaver.
         let msc = MscConfig {
             layout,
@@ -341,7 +355,7 @@ impl SuperTransmitter {
         cfg.rms = rms;
         cfg.clip = super_clip(mode);
         let tx = Transmitter::new(cfg);
-        let enc = hamdrm_super::GroupEncoder::new(mode, tx.msc_cells())?;
+        let enc = hamdrm_super::GroupEncoder::with_depth(mode, tx.msc_cells(), depth)?;
         Some(Self { tx, enc })
     }
 
@@ -378,11 +392,21 @@ impl SuperTransmitter {
         }
     }
 
-    /// End a transmission: one more frame (pilots, FAC and cells without data: random
+    /// The interleaver depth, groups.
+    pub fn depth(&self) -> usize {
+        self.enc.depth()
+    }
+
+    /// End a transmission: with an interleaver over groups, `depth − 1` groups
+    /// without data, then one more frame (pilots, FAC and cells without data: random
     /// QPSK). The
     /// receiver needs the symbols after a frame to estimate the channel in it, so
     /// without this frame the last group can lose its last frame.
     pub fn push_tail(&mut self, out: &mut Vec<f32>) {
+        // The interleaver over groups still holds cells of the last groups.
+        for _ in 1..self.enc.depth() {
+            self.push_group(&[], out);
+        }
         // Random QPSK cells: equal cells would add up to one large peak.
         let mut x: u32 = 0x1234_5678;
         let cells: Vec<Cplx> = (0..self.tx.msc_cells())

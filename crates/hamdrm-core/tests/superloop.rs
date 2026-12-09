@@ -108,6 +108,24 @@ fn analytic_band(audio: &[f32], band: Option<(f64, f64)>) -> Vec<Cplx> {
     v
 }
 
+/// A transmitter with the interleaver depth of the test run: `SUPER_DEPTH` (groups,
+/// default 1).
+fn make_tx(layout: Layout, mode: usize) -> SuperTransmitter {
+    let depth = std::env::var("SUPER_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    SuperTransmitter::with_depth(
+        layout,
+        mode,
+        "TEST1",
+        hamdrm_core::params::DEFAULT_DC_FREQ,
+        0.2,
+        depth,
+    )
+    .unwrap()
+}
+
 /// The peak reduction of a test run: `SUPER_CLIP` = "ratio_db,passes".
 fn env_clip() -> Option<Clip> {
     let v = std::env::var("SUPER_CLIP").ok()?;
@@ -174,7 +192,7 @@ fn send_file(
 ) -> (SuperFile, FileRun) {
     let mut rng = Rng::new(seed);
     let layout = Layout::new(Mode::B, Bandwidth::Wide);
-    let mut tx = SuperTransmitter::new(layout, mode, "TEST1").unwrap();
+    let mut tx = make_tx(layout, mode);
     let block = tx.layout().modcod.payload_bytes();
     let file = SuperFile {
         name: "test.bin".into(),
@@ -234,7 +252,7 @@ fn run_channel(
     model: Option<&ChannelModel>,
 ) -> (usize, usize, usize) {
     let mut rng = Rng::new(seed);
-    let mut tx = SuperTransmitter::new(layout, mode, "TEST1").unwrap();
+    let mut tx = make_tx(layout, mode);
     tx.transmitter().set_clip(env_clip());
     let mut audio: Vec<f32> = vec![0.0; SAMPLE_RATE as usize / 2];
     let mut sent = Vec::new();

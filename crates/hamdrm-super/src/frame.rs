@@ -4,15 +4,22 @@
 //! `frames` OFDM frames and holds
 //!
 //! - **data cells**: 8 100 of them (16 200 for BPSK), which is one BPSK or QPSK block,
-//!   two 16-QAM blocks or three 64-QAM blocks. A group is thus 4 s (QPSK and up) or
-//!   7.6 s (BPSK) in mode B at 2.5 kHz;
+//!   two 16-QAM blocks or three 64-QAM blocks. A group is thus 6.4 s (QPSK and up) or
+//!   12.4 s (BPSK) in mode B at 2.5 kHz;
 //! - **header cells**: all the other cells of the group, at least [`MIN_HEADER`].
 //!
 //! The data cells go through a cell interleaver over the whole group, so a fade of
 //! some frames is spread over all blocks of the group as erasures.
 //!
+//! **Interleaver over groups.** A group is 6.4 s, and a slow fade can take a large part
+//! of it. With a depth of D groups (2, 4 or 8; 1 is off) the data cells go through a
+//! convolutional interleaver, as the long interleaver of DRM does over frames (ES 201
+//! 980 §7.6): the data cell in slot s of a group is sent s mod D groups later. The
+//! cells of one code block are then spread evenly over D groups, and D − 1 more
+//! groups end a transmission. The header cells are not delayed.
+//!
 //! The header cells are spread evenly through the group. They carry one 7-bit word
-//! (the mode number and two spare bits) in a first-order Reed-Muller code of length
+//! (5 bits mode number, 2 bits interleaver depth) in a first-order Reed-Muller code of length
 //! 64, repeated to fill the cells and scrambled. The receiver adds all repeats and
 //! decodes the word with a fast Hadamard transform. With hundreds of cells this works
 //! far below the threshold of the most robust mode. The header gives the receiver
@@ -75,6 +82,10 @@ pub struct GroupLayout {
     header: Vec<u32>,
     /// Position of the data cell with the code index i (interleaver included).
     data: Vec<u32>,
+    /// Positions of the data cells in the order of the air: slot s.
+    slots: Vec<u32>,
+    /// The slot of the data cell with the code index i.
+    slot_of: Vec<u32>,
     scramble: Vec<u8>,
 }
 
@@ -102,9 +113,10 @@ impl GroupLayout {
         while gcd(a, data_cells) != 1 {
             a += 2;
         }
-        let data = (0..data_cells)
-            .map(|i| slots[(a * i) % data_cells])
+        let slot_of: Vec<u32> = (0..data_cells)
+            .map(|i| ((a * i) % data_cells) as u32)
             .collect();
+        let data = slot_of.iter().map(|&s| slots[s as usize]).collect();
         Some(GroupLayout {
             mode,
             modcod,
@@ -113,6 +125,8 @@ impl GroupLayout {
             blocks: data_cells / modcod.cells(),
             header,
             data,
+            slots,
+            slot_of,
             scramble: scramble_bits(n_header),
         })
     }
@@ -157,24 +171,66 @@ fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// The header word of a mode (the two spare bits are 0).
-fn header_word(mode: usize) -> u8 {
-    mode as u8 & 0x1F
+/// The interleaver depths (groups) that the header can name.
+pub const DEPTHS: [usize; 4] = [1, 2, 4, 8];
+
+/// The header word of a mode and an interleaver depth.
+fn header_word(mode: usize, depth: usize) -> u8 {
+    let code = DEPTHS.iter().position(|&d| d == depth).unwrap_or(0) as u8;
+    (mode as u8 & 0x1F) | code << 5
+}
+
+/// The mode of a header word.
+fn word_mode(word: u8) -> usize {
+    (word & 0x1F) as usize
+}
+
+/// The interleaver depth of a header word.
+fn word_depth(word: u8) -> usize {
+    DEPTHS[(word >> 5 & 3) as usize]
+}
+
+/// The cell in slot `s` of the branches that have no data yet (the first groups of
+/// a transmission): a fixed pattern of QPSK points.
+fn filler(s: usize) -> Cplx {
+    let x = (s as u32).wrapping_mul(0x9E37_79B1) ^ 0x5bd1_e995;
+    let x = (x ^ x >> 15).wrapping_mul(0x85EB_CA6B);
+    let v = std::f64::consts::FRAC_1_SQRT_2;
+    Cplx::new(
+        if x & 0x1_0000 == 0 { v } else { -v },
+        if x & 0x2_0000 == 0 { v } else { -v },
+    )
 }
 
 /// Makes the MSC cells of groups.
 pub struct GroupEncoder {
     layout: GroupLayout,
     enc: Encoder,
+    depth: usize,
+    /// The data cells (by slot) of the last `depth − 1` groups, newest at the back.
+    history: VecDeque<Vec<Cplx>>,
 }
 
 impl GroupEncoder {
     pub fn new(mode: usize, n_mux: usize) -> Option<Self> {
+        Self::with_depth(mode, n_mux, 1)
+    }
+
+    /// With an interleaver over `depth` groups (one of [`DEPTHS`]).
+    pub fn with_depth(mode: usize, n_mux: usize, depth: usize) -> Option<Self> {
         let layout = GroupLayout::new(mode, n_mux)?;
-        Some(GroupEncoder {
+        DEPTHS.contains(&depth).then(|| GroupEncoder {
             enc: Encoder::new(layout.modcod),
             layout,
+            depth,
+            history: VecDeque::new(),
         })
+    }
+
+    /// The interleaver depth, groups. A transmission ends with `depth − 1` more
+    /// groups (of any payload), which carry the delayed cells of the last groups.
+    pub fn depth(&self) -> usize {
+        self.depth
     }
 
     pub fn layout(&self) -> &GroupLayout {
@@ -183,7 +239,7 @@ impl GroupEncoder {
 
     /// Encode [`GroupLayout::payload_bytes`] bytes into the MSC cells of
     /// [`GroupLayout::frames`] OFDM frames (one after the other in the result).
-    pub fn encode(&self, payload: &[u8]) -> Vec<Cplx> {
+    pub fn encode(&mut self, payload: &[u8]) -> Vec<Cplx> {
         let l = &self.layout;
         assert_eq!(payload.len(), l.payload_bytes(), "payload of one group");
         let mut coded = Vec::with_capacity(l.data.len());
@@ -191,10 +247,32 @@ impl GroupEncoder {
             self.enc.encode(block, &mut coded);
         }
         let mut out = vec![Cplx::new(0.0, 0.0); l.cells()];
-        for (i, &c) in coded.iter().enumerate() {
-            out[l.data[i] as usize] = c;
+        if self.depth == 1 {
+            for (i, &c) in coded.iter().enumerate() {
+                out[l.data[i] as usize] = c;
+            }
+        } else {
+            let mut now = vec![Cplx::new(0.0, 0.0); coded.len()];
+            for (i, &c) in coded.iter().enumerate() {
+                now[l.slot_of[i] as usize] = c;
+            }
+            // Slot s carries the cell of the group that was s mod depth groups ago.
+            for (s, &p) in l.slots.iter().enumerate() {
+                let back = s % self.depth;
+                out[p as usize] = if back == 0 {
+                    now[s]
+                } else if back <= self.history.len() {
+                    self.history[self.history.len() - back][s]
+                } else {
+                    filler(s)
+                };
+            }
+            self.history.push_back(now);
+            while self.history.len() >= self.depth {
+                self.history.pop_front();
+            }
         }
-        let word = header_word(l.mode);
+        let word = header_word(l.mode, self.depth);
         for (j, &p) in l.header.iter().enumerate() {
             out[p as usize] = l.header_cell(j, word);
         }
@@ -206,7 +284,10 @@ impl GroupEncoder {
 #[derive(Debug, Clone)]
 pub struct GroupResult {
     pub mode: usize,
-    /// The payload of each block; `None` for a block that did not decode.
+    /// The interleaver depth, groups.
+    pub depth: usize,
+    /// The payload of each block; `None` for a block that did not decode. Empty for
+    /// the first `depth − 1` groups after the lock: no group is complete yet.
     pub blocks: Vec<Option<Vec<u8>>>,
     /// LDPC iterations of each block.
     pub iterations: Vec<usize>,
@@ -239,6 +320,11 @@ pub struct GroupDecoder {
     probes: Vec<GroupLayout>,
     /// When locked: the layout, and the frames until the current group is complete.
     lock: Option<(GroupLayout, usize)>,
+    /// The interleaver depth of the signal.
+    depth: usize,
+    /// The data cells (by slot, weights over the noise) of the last `depth` groups,
+    /// newest at the back.
+    history: VecDeque<Vec<Cell>>,
     misses: usize,
     decoder: Option<Decoder>,
     /// The limit of LDPC iterations for a block.
@@ -259,6 +345,8 @@ impl GroupDecoder {
             frames: VecDeque::new(),
             probes,
             lock: None,
+            depth: 1,
+            history: VecDeque::new(),
             misses: 0,
             decoder: None,
             max_iterations: 100,
@@ -287,6 +375,7 @@ impl GroupDecoder {
         self.frames.clear();
         self.lock = None;
         self.misses = 0;
+        self.history.clear();
     }
 
     /// The next OFDM frame; returns a group when this frame completes one.
@@ -304,7 +393,20 @@ impl GroupDecoder {
             }
             *left = layout.frames;
             let layout = layout.clone();
-            let cells = self.last_frames(layout.frames)?;
+            let Some(cells) = self.last_frames(layout.frames) else {
+                if self.depth == 1 {
+                    return None;
+                }
+                // A lost group is still a step of the interleaver: its cells are
+                // erasures in the groups that it has a part of.
+                let cells = vec![Cell::default(); layout.cells()];
+                let fit = HeaderFit {
+                    word: header_word(layout.mode, self.depth),
+                    metric: 0.0,
+                    noise: 1.0,
+                };
+                return Some(self.decode(&layout, &cells, &fit));
+            };
             let fit = Self::fit_header(&layout, &cells);
             let good = fit.metric >= KEEP && self.accepts(fit.word, &layout);
             if good {
@@ -314,17 +416,23 @@ impl GroupDecoder {
                 if self.misses >= MISSES {
                     self.lock = None;
                     self.misses = 0;
+                    self.history.clear();
                     return None;
                 }
             }
             // A new mode of the same group length takes effect at once.
-            let layout = if good && fit.word as usize != layout.mode {
-                let new = GroupLayout::new(fit.word as usize, self.n_mux)?;
+            let layout = if good && word_mode(fit.word) != layout.mode {
+                let new = GroupLayout::new(word_mode(fit.word), self.n_mux)?;
                 self.lock = Some((new.clone(), new.frames));
+                self.history.clear();
                 new
             } else {
                 layout
             };
+            if good && word_depth(fit.word) != self.depth {
+                self.depth = word_depth(fit.word);
+                self.history.clear();
+            }
             return Some(self.decode(&layout, &cells, &fit));
         }
         // Not locked: is a group complete with this frame?
@@ -337,8 +445,10 @@ impl GroupDecoder {
             if fit.metric < ACCEPT || !self.accepts(fit.word, probe) {
                 continue;
             }
-            let layout = GroupLayout::new(fit.word as usize, self.n_mux)?;
+            let layout = GroupLayout::new(word_mode(fit.word), self.n_mux)?;
             self.lock = Some((layout.clone(), layout.frames));
+            self.depth = word_depth(fit.word);
+            self.history.clear();
             self.misses = 0;
             return Some(self.decode(&layout, &cells, &fit));
         }
@@ -347,7 +457,7 @@ impl GroupDecoder {
 
     /// A header word is a mode of the ladder with the group length of `probe`.
     fn accepts(&self, word: u8, probe: &GroupLayout) -> bool {
-        LADDER.get(word as usize).is_some_and(|m| {
+        LADDER.get(word_mode(word)).is_some_and(|m| {
             GroupLayout::data_cells(m.constellation)
                 == GroupLayout::data_cells(probe.modcod.constellation)
         })
@@ -428,8 +538,9 @@ impl GroupDecoder {
             self.decoder = Some(Decoder::new(layout.modcod));
         }
         let noise = fit.noise.max(1e-12);
-        let data: Vec<Cell> = layout
-            .data
+        // The data cells by slot, with the weight over the noise of this group.
+        let now: Vec<Cell> = layout
+            .slots
             .iter()
             .map(|&p| {
                 let c = cells[p as usize];
@@ -439,6 +550,22 @@ impl GroupDecoder {
                 }
             })
             .collect();
+        self.history.push_back(now);
+        while self.history.len() > self.depth {
+            self.history.pop_front();
+        }
+        // The oldest group in the history is complete with this one: its slot s
+        // came s mod depth groups after it.
+        let complete = self.history.len() == self.depth;
+        let data: Vec<Cell> = if complete {
+            layout
+                .slot_of
+                .iter()
+                .map(|&s| self.history[s as usize % self.depth][s as usize])
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (mut blocks, mut iterations) = (Vec::new(), Vec::new());
         if let Some(dec) = self.decoder.as_mut() {
             for block in data.chunks_exact(layout.modcod.cells()) {
@@ -459,6 +586,7 @@ impl GroupDecoder {
         let mean = received.iter().sum::<f64>() / received.len().max(1) as f64;
         GroupResult {
             mode: layout.mode,
+            depth: self.depth,
             blocks,
             iterations,
             header_metric: fit.metric,
@@ -495,16 +623,59 @@ mod tests {
     }
 
     /// Mode B, 2.5 kHz.
-    const N_MUX: usize = 872;
+    const N_MUX: usize = 530;
 
     fn payload(n: usize, rng: &mut Rng) -> Vec<u8> {
         (0..n).map(|_| (rng.next() >> 40) as u8).collect()
     }
 
+    /// The interleaver over groups: all groups come back after `depth − 1` more
+    /// groups, also when one whole group in each `depth` is lost.
+    #[test]
+    fn interleaver_over_groups() {
+        for (mode, depth) in [(3, 2), (1, 4), (6, 4), (0, 2), (3, 8)] {
+            let mut rng = Rng(77);
+            let mut enc = GroupEncoder::with_depth(mode, N_MUX, depth).unwrap();
+            let n = enc.layout().payload_bytes();
+            let frames = enc.layout().frames;
+            let per = enc.layout().blocks;
+            let block = n / per;
+            let mut dec = GroupDecoder::new(N_MUX);
+            let sent: Vec<Vec<u8>> = (0..6).map(|_| payload(n, &mut rng)).collect();
+            let mut got = Vec::new();
+            for g in 0..6 + depth - 1 {
+                let data = sent.get(g).cloned().unwrap_or_else(|| vec![0; n]);
+                let cells = enc.encode(&data);
+                // Mode 1 (rate 1/4) at depth 4 takes the loss of each fourth group.
+                let lost = (mode, depth) == (1, 4) && g % 4 == 2;
+                for f in cells.chunks(N_MUX) {
+                    let frame: Vec<Cell> = f
+                        .iter()
+                        .map(|&c| Cell {
+                            sig: c + rng.gauss(0.01),
+                            weight: 1.0,
+                        })
+                        .collect();
+                    if let Some(r) = dec.push((!lost).then_some(&frame[..])) {
+                        assert_eq!((r.mode, r.depth), (mode, depth));
+                        got.extend(r.blocks);
+                    }
+                }
+                let _ = frames;
+            }
+            let want: Vec<Option<Vec<u8>>> = sent
+                .iter()
+                .flat_map(|g| g.chunks(block).map(|b| Some(b.to_vec())))
+                .collect();
+            assert_eq!(got.len(), want.len(), "mode {mode} depth {depth}");
+            assert!(got == want, "mode {mode} depth {depth}");
+        }
+    }
+
     #[test]
     fn layouts_fill_whole_frames() {
         for mode in 0..LADDER.len() {
-            for n_mux in [399, 537, 627, 872, 1163] {
+            for n_mux in [339, 369, 455, 530, 647, 704] {
                 let l = GroupLayout::new(mode, n_mux).unwrap();
                 assert!(l.header_cells() >= MIN_HEADER);
                 assert_eq!(l.header.len() + l.data.len(), l.cells());
@@ -514,9 +685,9 @@ mod tests {
                 }
             }
         }
-        // 10 frames (4 s) for QPSK and up, 19 frames (7.6 s) for BPSK.
-        assert_eq!(GroupLayout::new(1, N_MUX).unwrap().frames, 10);
-        assert_eq!(GroupLayout::new(0, N_MUX).unwrap().frames, 19);
+        // 16 frames (6.4 s) for QPSK and up, 31 frames (12.4 s) for BPSK.
+        assert_eq!(GroupLayout::new(1, N_MUX).unwrap().frames, 16);
+        assert_eq!(GroupLayout::new(0, N_MUX).unwrap().frames, 31);
     }
 
     /// Send `groups` groups of `mode` after `lead` frames of noise; the weights are
@@ -529,7 +700,7 @@ mod tests {
         lose: impl Fn(usize) -> bool,
     ) -> (Vec<Vec<u8>>, Vec<GroupResult>) {
         let mut rng = Rng(0x1234_5678_9ABC_DEF1 + mode as u64);
-        let enc = GroupEncoder::new(mode, N_MUX).unwrap();
+        let mut enc = GroupEncoder::new(mode, N_MUX).unwrap();
         let var = 10f64.powf(-esn0_db / 10.0);
         let mut dec = GroupDecoder::new(N_MUX);
         let (mut sent, mut got) = (Vec::new(), Vec::new());
@@ -607,11 +778,11 @@ mod tests {
 
     #[test]
     fn lost_frames_are_erasures() {
-        // QPSK 1/2 with frames 3 and 4 of each group lost (a fifth of the cells).
-        let (sent, got) = run(3, 3, 0, 12.0, |f| matches!(f % 10, 3 | 4));
+        // QPSK 1/2 with frames 3 to 5 of each group lost (a fifth of the cells).
+        let (sent, got) = run(3, 3, 0, 12.0, |f| matches!(f % 16, 3..=5));
         assert_eq!(got.len(), 3);
         for (s, g) in sent.iter().zip(&got) {
-            assert_eq!(g.lost_frames, 2);
+            assert_eq!(g.lost_frames, 3);
             assert_eq!(joined(g).as_ref(), Some(s));
         }
     }
