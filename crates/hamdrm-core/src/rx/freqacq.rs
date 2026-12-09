@@ -19,6 +19,12 @@ use std::collections::VecDeque;
 const FFT_LEN: usize = 6 * 1024;
 /// Pilot offsets from DC in FFT bins: 375, 1125, 1500 Hz / 7.8125 Hz.
 const PILOT_BINS: [usize; 3] = [48, 144, 192];
+/// The fourth pilot of the 4 kHz layout (`tables::high_pilot`): 3375 Hz / 7.8125 Hz.
+const HIGH_PILOT_BIN: usize = 432;
+/// The fourth pilot is there when its noise-normalised power is above this, and
+/// above this part of the mean of the three others. Noise alone gives 1 ± 0.3.
+const HIGH_PILOT_BOUND: Real = 2.5;
+const HIGH_PILOT_SHARE: Real = 0.3;
 /// Number of periodograms averaged (Dream: NUM_FFT_RES_AV_BLOCKS).
 const NUM_AVERAGE: usize = 13;
 /// Hop between periodograms in samples (one mode-A/B symbol).
@@ -66,6 +72,8 @@ pub struct Acquisition {
     pub score: Real,
     /// Mean input power over the analysed span (window-weighted), |sample|².
     pub power: Real,
+    /// The fourth frequency pilot is there: the 4 kHz layout of SuperHAMDRM.
+    pub high_pilot: bool,
 }
 
 #[derive(Debug)]
@@ -167,7 +175,7 @@ impl FreqAcquisition {
             .collect();
 
         let bin_hz = Real::from(SAMPLE_RATE) / n as Real;
-        let top = n / 2 - PILOT_BINS[2] - 1;
+        let top = n / 2 - HIGH_PILOT_BIN - 2;
         let lo = ((self.search.min_hz / bin_hz).floor().max(1.0) as usize).min(top);
         let hi = ((self.search.max_hz / bin_hz).ceil().max(1.0) as usize).min(top);
 
@@ -208,7 +216,13 @@ impl FreqAcquisition {
                 }
             }
             let frac = if den > 0.0 { num / den } else { 0.0 };
+            // The strongest of the bin and its neighbours: the tone can be
+            // between two bins.
+            let high = (d + HIGH_PILOT_BIN - 1..=d + HIGH_PILOT_BIN + 1)
+                .map(|i| norm[i])
+                .fold(0.0, Real::max);
             Acquisition {
+                high_pilot: high > HIGH_PILOT_BOUND && high > HIGH_PILOT_SHARE * score / 3.0,
                 dc_hz: (d as Real + frac) * bin_hz,
                 score,
                 power,

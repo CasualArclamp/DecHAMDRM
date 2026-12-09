@@ -15,6 +15,16 @@ pub use hamdrm_core::params::{Bandwidth, Guard, Interleave, Layout, Mode, MscCon
 pub use hamdrm_core::rx::{ChainVisuals, PdsAxis, ReceiverConfig, RxState, RxStatus};
 pub use hamdrm_data::bsr::BsrRequest;
 pub use hamdrm_super::{DEPTHS, LADDER, THRESHOLD_DB};
+
+/// The SNR (in 2.5 kHz) from which ladder mode `mode` works with this
+/// bandwidth, dB. [`THRESHOLD_DB`] is for 2.5 kHz. A signal with more carriers
+/// has more power at the same level of each carrier, so its SNR is higher by
+/// the ratio of the numbers of carriers (4 kHz: 2.2 dB in mode B).
+pub fn threshold_db(mode: usize, layout: Layout) -> f64 {
+    let wide = Layout::new(layout.mode, Bandwidth::Wide).num_carriers() as f64;
+    THRESHOLD_DB[mode.min(THRESHOLD_DB.len() - 1)]
+        + 10.0 * (layout.num_carriers() as f64 / wide).log10()
+}
 pub use tx::{SuperSettings, TxSettings};
 
 use decdsss_audio::{InputOptions, InputStream, OutputOptions, OutputStream};

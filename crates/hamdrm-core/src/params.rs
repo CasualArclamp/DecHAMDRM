@@ -226,13 +226,20 @@ impl fmt::Display for Mode {
 
 /// Spectrum occupancy: the FAC's 1-bit field. EasyDRF calls SO_0 "2.3 kHz" and SO_1
 /// "2.5 kHz" (`FAC.cpp:404,429`).
+///
+/// `Four` is our own layout for SuperHAMDRM and SuperTEST only: the same carriers
+/// and pilots, with more carriers above them up to 4 kHz above the DC carrier, and a
+/// fourth frequency pilot (`tables::high_pilot`). The FAC says it with a bit of the
+/// SuperHAMDRM extension byte (`fac::EXT_FOUR`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Bandwidth {
     Narrow,
     Wide,
+    Four,
 }
 
 impl Bandwidth {
+    /// The HamDRM bandwidths.
     pub const ALL: [Bandwidth; 2] = [Self::Narrow, Self::Wide];
 
     pub const fn index(self) -> usize {
@@ -249,6 +256,7 @@ impl fmt::Display for Bandwidth {
         f.write_str(match self {
             Self::Narrow => "2.3 kHz",
             Self::Wide => "2.5 kHz",
+            Self::Four => "4 kHz",
         })
     }
 }
@@ -271,10 +279,12 @@ impl Layout {
             .flat_map(|m| Bandwidth::ALL.into_iter().map(move |b| Layout::new(m, b)))
     }
 
-    /// Carrier range (Kmin, Kmax) (EasyDRF `TableCarrier.h:87-95`).
+    /// Carrier range (Kmin, Kmax) (EasyDRF `TableCarrier.h:87-95`). The 4 kHz row
+    /// is ours: the last carrier is a scattered-pilot carrier at or below 4 kHz
+    /// (3917, 3984 and 3975 Hz above the DC carrier).
     pub const fn carrier_range(self) -> (i32, i32) {
         const KMIN: [i32; 3] = [2, 1, 1];
-        const KMAX: [[i32; 3]; 2] = [[54, 45, 29], [58, 51, 31]];
+        const KMAX: [[i32; 3]; 3] = [[54, 45, 29], [58, 51, 31], [94, 85, 53]];
         let m = self.mode.index();
         (KMIN[m], KMAX[self.bandwidth.index()][m])
     }

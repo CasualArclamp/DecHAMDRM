@@ -295,8 +295,26 @@ pub fn boosted_pilots(mode: Mode, bw: Bandwidth) -> [i32; 4] {
         (BaseMode::B, Bandwidth::Wide) => [1, 3, 49, 51],
         (BaseMode::E, Bandwidth::Narrow) => [1, 29, 0, 0],
         (BaseMode::E, Bandwidth::Wide) => [1, 31, 0, 0],
+        // Ours, by the same rule: the scattered-pilot carriers at the two edges.
+        (BaseMode::A, Bandwidth::Four) => [2, 6, 90, 94],
+        (BaseMode::B, Bandwidth::Four) => [1, 3, 83, 85],
+        (BaseMode::E, Bandwidth::Four) => [1, 53, 0, 0],
     }
 }
+
+/// The fourth frequency pilot of the 4 kHz layout {carrier, phase/1024}: 3375 Hz
+/// above DC in every mode (3725 Hz in the audio). Our own; the HamDRM layouts
+/// have none.
+pub fn high_pilot(mode: Mode, bw: Bandwidth) -> Option<(u8, u16)> {
+    (bw == Bandwidth::Four).then(|| match mode.base() {
+        BaseMode::A => (81, 640),
+        BaseMode::B => (72, 173),
+        BaseMode::E => (45, 901),
+    })
+}
+
+/// Hz above the DC carrier of [`high_pilot`].
+pub const HIGH_PILOT_HZ: f64 = 3375.0;
 
 /// MSC code-rate indices per level, `[prot 0, prot 1]` (`TableMLC.h:449-464`).
 /// 4-QAM: HamDRM has one rate, 3/5, whatever the protection bit says; here that is

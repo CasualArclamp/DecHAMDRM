@@ -24,8 +24,7 @@ use eframe::egui::{
 use hamdrm_engine::decdsss_rig::{self, Method, Model};
 use hamdrm_engine::{
     Bandwidth, Command, Engine, Guard, Input, Interleave, LADDER, Layout, Mode, MscConfig, Options,
-    PttConfig, Qam, ReceiverConfig, RxState, SuperSettings, THRESHOLD_DB, TxSettings, View,
-    VoiceKind,
+    PttConfig, Qam, ReceiverConfig, RxState, SuperSettings, TxSettings, View, VoiceKind,
 };
 use prefs::Prefs;
 use std::collections::HashMap;
@@ -71,6 +70,7 @@ struct App {
     wf_pixels: Vec<Color32>,
     wf_seen: u64,
     wf_floor: f64,
+    wf_span: f64,
     palette: Vec<Color32>,
     fading_tex: Option<TextureHandle>,
     centre_tab: CentreTab,
@@ -122,7 +122,14 @@ impl App {
         let p = &self.prefs;
         TxSettings {
             msc: MscConfig {
-                layout: Layout::new(p.mode, p.bandwidth),
+                layout: Layout::new(
+                    p.mode,
+                    if p.super_on && p.super_four {
+                        Bandwidth::Four
+                    } else {
+                        p.bandwidth
+                    },
+                ),
                 qam: p.qam,
                 protection: p.protection,
                 interleave: if p.long {
@@ -175,7 +182,24 @@ impl App {
         }
     }
 
+    /// The highest frequency of the spectrum and the waterfall, Hz: 5 kHz for
+    /// a 4 kHz signal (in reception, or as the transmit choice), 3.5 kHz if not.
+    fn span_hz(&self) -> f64 {
+        let rx = self.view.signal_band_hz.is_some_and(|(_, b)| b > 3400.0);
+        if rx || (self.prefs.super_on && self.prefs.super_four) {
+            5000.0
+        } else {
+            3500.0
+        }
+    }
+
     fn update_waterfall(&mut self, ctx: &egui::Context) {
+        let span = self.span_hz();
+        if span != self.wf_span {
+            // The rows on the screen have the other scale.
+            self.wf_span = span;
+            self.wf_pixels.clear();
+        }
         let new = self.view.waterfall_count.saturating_sub(self.wf_seen) as usize;
         self.wf_seen = self.view.waterfall_count;
         if self.wf_pixels.is_empty() {
@@ -210,8 +234,8 @@ impl App {
             for x in 0..WF_COLS {
                 // Strongest bin under this pixel, so narrow lines are never skipped.
                 let last = row.len().saturating_sub(1);
-                let b0 = ((x as f64 / WF_COLS as f64 * 3500.0 / bin) as usize).min(last);
-                let b1 = (((x + 1) as f64 / WF_COLS as f64 * 3500.0 / bin) as usize)
+                let b0 = ((x as f64 / WF_COLS as f64 * span / bin) as usize).min(last);
+                let b1 = (((x + 1) as f64 / WF_COLS as f64 * span / bin) as usize)
                     .clamp(b0 + 1, last + 1);
                 let db = row
                     .get(b0..b1)
@@ -522,7 +546,8 @@ impl App {
         p.rect_filled(rect, 2.0, WELL);
         let spec_h = 110.0f32;
         let spec = egui::Rect::from_min_size(rect.min, vec2(w, spec_h));
-        let x_of = |hz: f64| rect.left() + (hz / 3500.0) as f32 * w;
+        let span = self.span_hz();
+        let x_of = |hz: f64| rect.left() + (hz / span) as f32 * w;
         // Signal band
         if let Some((a, b)) = self.view.signal_band_hz {
             p.rect_filled(
@@ -532,7 +557,7 @@ impl App {
             );
         }
         // Grid
-        for k in 0..=7 {
+        for k in 0..=(span / 500.0) as usize {
             let hz = k as f64 * 500.0;
             let x = x_of(hz);
             p.line_segment(
@@ -554,7 +579,7 @@ impl App {
             let pts: Vec<egui::Pos2> = s
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| (*i as f64 * self.view.spectrum_bin_hz) <= 3500.0)
+                .filter(|(i, _)| (*i as f64 * self.view.spectrum_bin_hz) <= span)
                 .map(|(i, &db)| {
                     let y = spec.top()
                         + 6.0
@@ -814,7 +839,7 @@ impl App {
             });
         };
         for (i, mc) in LADDER.iter().enumerate() {
-            let thr = THRESHOLD_DB[i];
+            let thr = hamdrm_engine::threshold_db(i, s.msc.layout);
             if let Some(v) = snr
                 && !line_done
                 && thr > v
@@ -984,8 +1009,31 @@ impl App {
                 ui.end_row();
                 ui.label("Bandwidth");
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.prefs.bandwidth, Bandwidth::Narrow, "2.3 kHz");
-                    ui.selectable_value(&mut self.prefs.bandwidth, Bandwidth::Wide, "2.5 kHz");
+                    let four = sup_on && self.prefs.super_four;
+                    for (bw, text) in [(Bandwidth::Narrow, "2.3 kHz"), (Bandwidth::Wide, "2.5 kHz")] {
+                        if ui
+                            .selectable_label(!four && self.prefs.bandwidth == bw, text)
+                            .clicked()
+                        {
+                            self.prefs.bandwidth = bw;
+                            self.prefs.super_four = false;
+                        }
+                    }
+                    if sup_on
+                        && ui
+                            .selectable_label(four, "4 kHz")
+                            .on_hover_text(
+                                "SuperHAMDRM and SuperTEST only: the same signal with more \
+                                 carriers, from 400 Hz to 4.3 kHz, and a fourth pilot at \
+                                 3725 Hz. About 1.8 times the speed. The path must pass \
+                                 audio to 4.4 kHz (an AM or FM transmitter, not an SSB \
+                                 filter of 2.7 kHz). The same level of each carrier needs \
+                                 2.2 dB more SNR in 2.5 kHz.",
+                            )
+                            .clicked()
+                    {
+                        self.prefs.super_four = true;
+                    }
                 });
                 ui.end_row();
                 if sup_on {
@@ -2089,6 +2137,7 @@ fn main() -> eframe::Result {
     let mut tx_super: Option<usize> = None;
     let mut tx_voice = false;
     let mut tx_test = false;
+    let mut tx_four = false;
     let mut send_after: Option<f64> = None;
     let mut send_to: Option<PathBuf> = None;
     let mut test_output: Option<String> = None;
@@ -2115,6 +2164,7 @@ fn main() -> eframe::Result {
             // Show the SuperHAMDRM transmit card with this mode.
             "--super" => tx_super = args.next().and_then(|v| v.parse().ok()),
             "--super-test" => tx_test = true,
+            "--super-4k" => tx_four = true,
             // Put this file into the transmit queue (for a screenshot).
             "--queue" => queue.extend(args.next().map(PathBuf::from)),
             // Set the TX switch to Voice, with LPC-10 (for a screenshot).
@@ -2161,6 +2211,7 @@ fn main() -> eframe::Result {
         prefs.super_on = true;
         prefs.super_mode = m.min(LADDER.len() - 1);
         prefs.super_test = tx_test;
+        prefs.super_four = tx_four;
     }
     if let Some(p) = tx_prot {
         prefs.protection = p.min(1);
@@ -2230,6 +2281,7 @@ fn main() -> eframe::Result {
                 wf_pixels: Vec::new(),
                 wf_seen: 0,
                 wf_floor: -1000.0,
+                wf_span: 3500.0,
                 palette: palette(),
                 fading_tex: None,
                 centre_tab: if start_channel {
