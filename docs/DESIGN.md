@@ -865,6 +865,13 @@ the switch *TX sends: Files / Voice* (preference `tx_source`). TX sends the file
 queue or starts the voice. The button says SEND or TALK as the switch is set; during a
 transmission it says STOP.
 
+**The transmit waterfall.** The engine wrote the waterfall rows when it put the
+samples into the output buffer (1.5 s). The rows were thus 1.5 s in front of the
+sound, they stopped 1.5 s before the end, and they came in steps as large as the
+steps in which the sound device takes its data. Each row now waits until its
+sound plays (a clock from the first sample of the transmission). The window flags
+`--send-after S`, `--output DEVICE` and `--fps` are for tests of this.
+
 Not checked: fading channels, and a real transmitter. The gain is real only if the
 operator sets the drive by the peak (ALC at its start). The audio path of the
 radio must not change the phase response much: a steep audio filter makes the

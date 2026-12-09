@@ -95,6 +95,10 @@ struct App {
     outputs: Vec<String>,
     ports: Vec<String>,
     started: Instant,
+    /// Test: send the queue at this time after the start.
+    send_after: Option<f64>,
+    /// Test: print the frames in each second (start of the second, frames).
+    fps: Option<(Instant, u32)>,
     shot: Option<Shot>,
 }
 
@@ -1740,6 +1744,27 @@ impl eframe::App for App {
         {
             self.voice_on = false;
         }
+        if self
+            .send_after
+            .is_some_and(|t| self.started.elapsed().as_secs_f64() >= t)
+        {
+            self.send_after = None;
+            let files = std::mem::take(&mut self.queue);
+            let s = self.settings();
+            self.engine.send(if self.prefs.super_on {
+                Command::SendSuperFiles(files, s, self.super_settings())
+            } else {
+                Command::SendFiles(files, s)
+            });
+        }
+        if let Some((t, n)) = &mut self.fps {
+            *n += 1;
+            if t.elapsed().as_secs_f64() >= 1.0 {
+                eprintln!("fps {n}{}", if self.view.tx.is_some() { " tx" } else { "" });
+                *t = Instant::now();
+                *n = 0;
+            }
+        }
         self.screenshot(ctx);
         // Every display frame: the constellations follow the signal symbol by symbol.
         ctx.request_repaint();
@@ -1950,6 +1975,9 @@ fn main() -> eframe::Result {
     let (mut tx_qam, mut tx_prot): (Option<String>, Option<u8>) = (None, None);
     let mut tx_super: Option<usize> = None;
     let mut tx_voice = false;
+    let mut send_after: Option<f64> = None;
+    let mut test_output: Option<String> = None;
+    let mut fps = false;
     let mut queue: Vec<PathBuf> = Vec::new();
     let mut hybrid_fetch = false;
     let (mut file, mut speed, mut out_dir, mut shot_path, mut after) =
@@ -1975,6 +2003,12 @@ fn main() -> eframe::Result {
             "--queue" => queue.extend(args.next().map(PathBuf::from)),
             // Set the TX switch to Voice, with LPC-10 (for a screenshot).
             "--tx-voice" => tx_voice = true,
+            // Tests: send the queue after this number of seconds, into this output
+            // device (an unattended run has no output without it), and print the
+            // frames of the window in each second.
+            "--send-after" => send_after = args.next().and_then(|v| v.parse().ok()),
+            "--output" => test_output = args.next(),
+            "--fps" => fps = true,
             "--hybrid-fetch" => hybrid_fetch = true,
             "--iq" => iq = true,
             // Live I/Q from this stereo input device (also in unattended runs).
@@ -2029,7 +2063,9 @@ fn main() -> eframe::Result {
     let opts = Options {
         input,
         // Unattended runs never play anything.
-        output: if unattended {
+        output: if let Some(o) = test_output {
+            Some(o)
+        } else if unattended {
             Some(String::new())
         } else {
             none_if_empty(&prefs.output)
@@ -2101,6 +2137,8 @@ fn main() -> eframe::Result {
                 outputs: Vec::new(),
                 ports: Vec::new(),
                 started: Instant::now(),
+                send_after,
+                fps: fps.then(|| (Instant::now(), 0)),
                 shot: shot_path.map(|path| Shot {
                     path,
                     after,

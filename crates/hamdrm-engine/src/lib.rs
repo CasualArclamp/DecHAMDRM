@@ -422,6 +422,12 @@ struct Worker {
     sup_id: u8,
     /// The last "signal at" line of the log: frequency and time.
     last_signal: Option<(f64, Instant)>,
+    /// Transmit waterfall rows that wait for their sound, with the time to show.
+    tx_rows: VecDeque<(Instant, Vec<f32>)>,
+    /// When the first samples of this transmission went to the output.
+    tx_clock: Option<Instant>,
+    /// Samples of this transmission written to the output.
+    tx_written: usize,
     /// The combined receiver of an I/Q input (then `rx` idles).
     div: Option<DiversityReceiver>,
     div_names: Vec<String>,
@@ -470,6 +476,9 @@ impl Worker {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_millis() as u8),
             last_signal: None,
+            tx_rows: VecDeque::new(),
+            tx_clock: None,
+            tx_written: 0,
             div: None,
             div_names: Vec::new(),
             files: FileReceiver::new(),
@@ -1099,6 +1108,9 @@ impl Worker {
             }
             self.keyed = false;
         }
+        self.tx_rows.clear();
+        self.tx_clock = None;
+        self.tx_written = 0;
         // Discard what the input captured during TX, then listen again.
         if let Source::Sound(s) | Source::IqSound(s) = &mut self.source {
             let n = s.available_frames();
@@ -1116,15 +1128,29 @@ impl Worker {
         };
         if free >= 4800 && !job.finished() {
             let block = job.next_block(free.min(19_200));
-            self.wf.push(&block, &mut self.new_rows);
             match &mut self.output {
                 Some(o) => {
+                    // The output buffer holds up to 1.5 s: a row of the waterfall
+                    // waits until its sound plays.
+                    let mut rows = Vec::new();
+                    self.wf.push(&block, &mut rows);
+                    let t0 = *self.tx_clock.get_or_insert_with(Instant::now);
+                    let n = rows.len();
+                    for (i, row) in rows.into_iter().enumerate() {
+                        let at = self.tx_written + block.len() * (i + 1) / n;
+                        let due = t0 + Duration::from_secs_f64(at as f64 / f64::from(RATE));
+                        self.tx_rows.push_back((due, row));
+                    }
+                    self.tx_written += block.len();
                     let _ = o.write(&block);
                 }
                 // No output: pace the waterfall at real time.
-                None => std::thread::sleep(Duration::from_secs_f64(
-                    block.len() as f64 / f64::from(RATE),
-                )),
+                None => {
+                    self.wf.push(&block, &mut self.new_rows);
+                    std::thread::sleep(Duration::from_secs_f64(
+                        block.len() as f64 / f64::from(RATE),
+                    ));
+                }
             }
         } else if job.finished() {
             let drained = self
@@ -1132,12 +1158,17 @@ impl Worker {
                 .as_mut()
                 .is_none_or(|o| o.drain(Duration::from_millis(20)));
             if drained {
+                self.new_rows.extend(self.tx_rows.drain(..).map(|r| r.1));
                 let j = self.job.take().expect("job");
                 self.log(format!("TX done: {}", j.label()));
                 self.end_tx();
             }
         } else {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        let now = Instant::now();
+        while self.tx_rows.front().is_some_and(|r| r.0 <= now) {
+            self.new_rows.extend(self.tx_rows.pop_front().map(|r| r.1));
         }
     }
 
