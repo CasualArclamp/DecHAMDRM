@@ -783,8 +783,14 @@ that shows the fraction as DVB-T does.
 Checked: an engine test sends a file through the job and the receiver (mode 6,
 guard 1/8). The window received a recording of that signal with noise at 7.6 dB
 unattended (`--super 6` shows the card in such a run) and saved the same file.
-Not checked: the send path through a sound card, the two repeat buttons on the
-air, and a diversity (I/Q) input, which has no SuperHAMDRM receiver yet (step 9).
+The send path and the repeat are checked on a sound-card loop (VB-Audio cable A,
+no noise) with two engines, `cargo run --release -p hamdrm-engine --example
+super_loop`: A sends and stops at half of the blocks, B asks for more, A gets the
+request and sends that number, B saves a file equal to the one sent. Passed with
+mode 3 and guard 1/8, mode 6 and the HamDRM guard, mode 1 and guard 1/16.
+Not checked: the buttons themselves by hand (the test sends the same commands),
+a radio path, and a diversity (I/Q) input, which has no SuperHAMDRM receiver yet
+(step 9).
 
 ## Open items
 

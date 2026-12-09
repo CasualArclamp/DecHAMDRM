@@ -418,6 +418,8 @@ struct Worker {
     /// When the last request for it came (one request is in many blocks).
     sup_request_at: Option<Instant>,
     sup_id: u8,
+    /// The last "signal at" line of the log: frequency and time.
+    last_signal: Option<(f64, Instant)>,
     /// The combined receiver of an I/Q input (then `rx` idles).
     div: Option<DiversityReceiver>,
     div_names: Vec<String>,
@@ -465,6 +467,7 @@ impl Worker {
             sup_id: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_millis() as u8),
+            last_signal: None,
             div: None,
             div_names: Vec::new(),
             files: FileReceiver::new(),
@@ -1201,8 +1204,21 @@ impl Worker {
             self.rx_event(ev);
         }
         for ev in self.sup.push(&block) {
-            if let SuperEvent::Group(g) = ev {
-                self.super_group(g);
+            match ev {
+                SuperEvent::Group(g) => self.super_group(g),
+                // The station name, also where the HamDRM receiver has no lock
+                // (another guard interval, a low SNR).
+                SuperEvent::Rx(ReceiverEvent::Fac {
+                    fac,
+                    label: Some(l),
+                }) if super_mode(fac.ext).is_some()
+                    && !l.is_empty()
+                    && self.heard.as_deref() != Some(&l) =>
+                {
+                    self.log(format!("station {l}"));
+                    self.heard = Some(l);
+                }
+                _ => {}
             }
         }
     }
@@ -1281,7 +1297,15 @@ impl Worker {
             // The HamDRM receiver finds the pilots of a SuperHAMDRM signal again and
             // again where it cannot lock (another guard interval): say it once.
             ReceiverEvent::SignalFound { .. } if self.super_active() => {}
-            ReceiverEvent::SignalFound { dc_hz } => self.log(format!("signal at {dc_hz:.0} Hz")),
+            ReceiverEvent::SignalFound { dc_hz } => {
+                let again = self.last_signal.is_some_and(|(f, t)| {
+                    (f - dc_hz).abs() < 5.0 && t.elapsed() < Duration::from_secs(30)
+                });
+                self.last_signal = Some((dc_hz, Instant::now()));
+                if !again {
+                    self.log(format!("signal at {dc_hz:.0} Hz"));
+                }
+            }
             ReceiverEvent::Configured(c) => self.log(format!("receiving {c}")),
             ReceiverEvent::Fac { fac, label } => {
                 self.service = Some((fac.service, fac.ext));
