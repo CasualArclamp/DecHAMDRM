@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "hamdrm-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "hamdrm-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "decdrm-core",
  "hamdrm-data",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "hamdrm-data"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "decdrm-core",
  "lzma-rs",
@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "hamdrm-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "decdrm-core",
  "decdsss-audio",
@@ -1449,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "hamdrm-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "hamdrm-core",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "hamdrm-neural"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "hamdrm-super"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "decdrm-core",
  "decsat-core",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "hamdrm-voice"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "decdrm-core",

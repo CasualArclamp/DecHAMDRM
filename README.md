@@ -29,6 +29,14 @@ with **EasyPal**, **EasyDRF** and **QSSTV**.
 - Picture → JPEG 2000 transcoder with a quality slider and a live preview of what the
   other station will see, with the file size and air time.
 
+**SuperHAMDRM** (between DecHAMDRM stations)
+- 12 modes with an LDPC + BCH code on the HamDRM signal, from BPSK 1/4 (works from
+  −2.5 dB SNR, 248 bit/s) to 64-QAM 5/6 (6165 bit/s). The list is in `docs/DESIGN.md`.
+- Guard intervals 1/4 to 1/32, an interleaver of up to 51 s, and a fountain code for
+  files: each received block helps.
+- SuperTEST: a slow message on two pilot carriers gives the mode and the callsign
+  before the data decodes.
+
 **Digital voice**
 - EasyDRF-compatible LPC-10.
 - A neural codec (Kyutai's Mimi, on the CPU) between DecHAMDRM stations: 4.4 to
@@ -48,6 +56,8 @@ with **EasyPal**, **EasyDRF** and **QSSTV**.
 | Channel tab | Picture → JPEG 2000 transcoder |
 | ![Digital voice](docs/images/releases/v0.1.0/voice.png) | ![Diversity reception](docs/images/releases/v0.2.0/diversity.png) |
 | Receiving neural digital voice | Three I/Q recordings of one AM broadcast, six branches combined |
+| ![SuperHAMDRM reception](docs/images/releases/v0.3.0/receive.png) | ![SuperTEST](docs/images/releases/v0.3.0/supertest.png) |
+| Receiving a SuperHAMDRM file | SuperTEST: mode and callsign from the pilot message |
 
 ## Interoperability
 
