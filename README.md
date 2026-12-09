@@ -36,6 +36,9 @@ with **EasyPal**, **EasyDRF** and **QSSTV**.
   files: each received block helps.
 - SuperTEST: a slow message on two pilot carriers gives the mode and the callsign
   before the data decodes.
+- A 4 kHz layout for paths with wide audio (an AM or FM transmitter): about 1.8
+  times the speed, to 10 960 bit/s.
+- Files are compressed with LZMA2 or PPMd when that makes them smaller.
 
 **Digital voice**
 - EasyDRF-compatible LPC-10.
