@@ -661,6 +661,9 @@ fn test_carrier() {
             depth
         );
         assert!(state.good >= 8 && state.good == state.expected, "{state:?}");
+        // Each second message has a character of the callsign.
+        assert_eq!(state.call_text().as_deref(), Some("TEST1"), "mode {mode}");
+        assert!(state.call_complete());
     }
     let (good, sent, state, locks, _) = test_carrier_run(3, 1, false, true, 3, None, 3, None);
     assert_eq!((good, sent, state, locks), (sent, sent, None, 0));
@@ -673,6 +676,8 @@ fn test_carrier() {
 fn test_tune() {
     use hamdrm_core::rx::{Receiver, ReceiverEvent};
     use hamdrm_core::testcarrier::{TestMessage, TuneSignal};
+    // The callsign that the last run got.
+    let call = std::cell::RefCell::new(None);
     let run = |audio: Vec<f32>| -> (Vec<TestMessage>, bool, usize) {
         let mut rx = Receiver::new(ReceiverConfig::default());
         let mut messages = Vec::new();
@@ -688,6 +693,7 @@ fn test_tune() {
             }
         }
         let vis = rx.visuals().chain;
+        *call.borrow_mut() = rx.tune_state().and_then(|s| s.call_text());
         (
             messages,
             vis.test_state.is_some() && vis.test.len() >= 60,
@@ -704,9 +710,10 @@ fn test_tune() {
         (Mode::E, Guard::Quarter, 350.0, None),
     ] {
         let layout = Layout::new(mode.with_guard(guard).unwrap(), Bandwidth::Wide);
-        let mut tune = TuneSignal::new(layout, 5, 2, dc, 0.1);
+        let mut tune = TuneSignal::new(layout, 5, 2, "N0CALL/P", dc, 0.1);
         let mut audio: Vec<f32> = vec![0.0; 24_000];
-        while audio.len() < 20 * SAMPLE_RATE as usize {
+        // The callsign has 8 characters and the end mark: 18 messages.
+        while audio.len() < 40 * SAMPLE_RATE as usize {
             tune.push_symbol(&mut audio);
         }
         // The level is as asked for.
@@ -729,6 +736,11 @@ fn test_tune() {
             (5, 2, 0)
         );
         assert!(shown);
+        assert_eq!(
+            call.borrow().as_deref(),
+            Some("N0CALL/P"),
+            "{mode:?} {guard:?}"
+        );
     }
     // Three plain tones (the TUNE of EasyDRF), and noise: no message.
     let tones: Vec<f32> = (0..20 * SAMPLE_RATE as usize)

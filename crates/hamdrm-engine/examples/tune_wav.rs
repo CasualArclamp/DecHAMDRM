@@ -13,7 +13,14 @@ fn main() {
         sample_format: hound::SampleFormat::Int,
     };
     let mut w = hound::WavWriter::create(path, spec).unwrap();
-    let mut tune = TuneSignal::new(Layout::new(Mode::B, Bandwidth::Wide), 5, 2, 350.0, 0.2);
+    let mut tune = TuneSignal::new(
+        Layout::new(Mode::B, Bandwidth::Wide),
+        5,
+        2,
+        "N0CALL/P",
+        350.0,
+        0.2,
+    );
     let mut audio = vec![0.0; 24_000];
     while audio.len() < seconds * 48_000 {
         tune.push_symbol(&mut audio);

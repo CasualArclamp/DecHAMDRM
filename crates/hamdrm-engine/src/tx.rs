@@ -347,6 +347,7 @@ impl TxJob {
             sup.layout(s),
             sup.mode as u8,
             depth,
+            &s.call,
             s.dc_freq,
             s.rms,
         );

@@ -405,6 +405,8 @@ pub struct SuperTransmitter {
     test: bool,
     /// Symbols of the present test message that are not sent yet.
     test_left: usize,
+    /// Messages sent: the even ones have the mode, the odd ones the callsign.
+    test_count: usize,
 }
 
 impl SuperTransmitter {
@@ -455,6 +457,7 @@ impl SuperTransmitter {
             next_guard: None,
             test: false,
             test_left: 0,
+            test_count: 0,
         })
     }
 
@@ -618,13 +621,22 @@ impl SuperTransmitter {
             return;
         }
         if self.test_left == 0 {
-            let message = crate::testcarrier::TestMessage {
-                mode: self.enc.layout().mode as u8,
-                depth: hamdrm_super::DEPTHS
-                    .iter()
-                    .position(|&d| d == self.enc.depth())
-                    .unwrap_or(0) as u8,
-                offset: (frame & 63) as u8,
+            use crate::testcarrier::TestMessage;
+            // Each second message: one character of the callsign.
+            let number = self.test_count;
+            self.test_count += 1;
+            let message = if number % 2 == 1 {
+                let call = &self.tx.config().label;
+                TestMessage::call(call, number / 2 % TestMessage::call_messages(call))
+            } else {
+                TestMessage {
+                    mode: self.enc.layout().mode as u8,
+                    depth: hamdrm_super::DEPTHS
+                        .iter()
+                        .position(|&d| d == self.enc.depth())
+                        .unwrap_or(0) as u8,
+                    offset: (frame & 63) as u8,
+                }
             };
             self.tx.push_test_symbols(&message.symbols());
             self.test_left = crate::testcarrier::MSG_SYMBOLS;

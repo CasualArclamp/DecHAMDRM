@@ -1094,6 +1094,22 @@ Other changes of this date:
 - Not good: on a tune signal a FAC with errors can pass its CRC. The window
   then shows "locked" and "waiting for the first group" for a short time.
 
+### Callsign in the pilot message (2026-12-09)
+
+- Each second pilot message carries one character of the callsign in place of
+  the mode: the mode bits 11 (the modes 12 to 15 do not exist), 4 bits for the
+  number of the character, 6 bits for the character (A to Z, 0 to 9, `/`, `-`,
+  and an end mark). The format is in `testcarrier.rs`.
+- A callsign of 6 characters needs 14 messages: 22 s in mode B.
+- The mode message, which also gives the group timing, now comes each 3.2 s and
+  not each 1.6 s.
+- Both readers collect the characters (`TestState::call_text`), and the window
+  shows the callsign below the mode. It is green when it is complete.
+- The tune reader adds only the copies of the mode message; it reads each
+  character one time.
+- Tests: `test_carrier` (a transmission) and `test_tune` (the tune signal, to
+  0 dB) get the complete callsign.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.

@@ -28,6 +28,17 @@
 //! | 6 | the frame of the group in which this message starts |
 //! | 5 | CRC-5 (x⁵ + x² + 1) of the 12 bits before it |
 //!
+//! Each second message carries one character of the callsign in place of the
+//! mode. The modes 12 to 15 do not exist, so the mode bits 11 mark it:
+//!
+//! | bits | content |
+//! |---|---|
+//! | 2 | 11 |
+//! | 4 | number of the character, 0 to 15 |
+//! | 6 | the character: 0 = end of the callsign, 1 to 26 = A to Z, 27 to 36 = 0 to 9, 37 = `/`, 38 = `-` |
+//!
+//! The characters come in sequence, then the end mark, then the first one again.
+//!
 //! The receiver ([`TestCarrier`]) uses the tone of each carrier as its phase
 //! reference (the mean of the last symbols), so it reads the message without the
 //! channel estimate and without frame synchronisation. The tones must be
@@ -80,7 +91,53 @@ fn crc5(bits: &[u8]) -> u8 {
     reg
 }
 
+/// Characters of a callsign in the message, the end mark included.
+pub const CALL_CHARS: usize = 16;
+/// The end mark in [`TestState::call`].
+const CALL_END: u8 = b'\n';
+
 impl TestMessage {
+    /// The message with character `index` of `call`; after the last character,
+    /// the end mark.
+    pub fn call(call: &str, index: usize) -> Self {
+        let code = match call.as_bytes().get(index).map(u8::to_ascii_uppercase) {
+            Some(c @ b'A'..=b'Z') => c - b'A' + 1,
+            Some(c @ b'0'..=b'9') => c - b'0' + 27,
+            Some(b'/') => 37,
+            Some(b'-') => 38,
+            // Other characters go out as a dash; no character is the end.
+            Some(_) => 38,
+            None => 0,
+        };
+        Self {
+            mode: 12 | (index >> 2 & 3) as u8,
+            depth: (index & 3) as u8,
+            offset: code,
+        }
+    }
+
+    /// The messages of a callsign: its characters (15 at most) and the end mark.
+    pub fn call_messages(call: &str) -> usize {
+        call.len().min(CALL_CHARS - 1) + 1
+    }
+
+    /// A callsign message: the number of the character, and the character in
+    /// ASCII (the end mark is a line feed). `None` for a mode message.
+    pub fn call_char(&self) -> Option<(usize, u8)> {
+        if self.mode < 12 {
+            return None;
+        }
+        let c = match self.offset {
+            0 => CALL_END,
+            c @ 1..=26 => b'A' + c - 1,
+            c @ 27..=36 => b'0' + c - 27,
+            37 => b'/',
+            38 => b'-',
+            _ => b'?',
+        };
+        Some((usize::from(self.mode & 3) << 2 | usize::from(self.depth), c))
+    }
+
     /// The 30 bits of the message.
     pub fn bits(&self) -> [u8; MSG_BITS] {
         let mut out = [0u8; MSG_BITS];
@@ -141,6 +198,53 @@ pub struct TestState {
     pub expected: u32,
     /// OFDM symbols since the last good message.
     pub age_symbols: usize,
+    /// The characters of the callsign that came, in ASCII; 0 = not yet.
+    pub call: [u8; CALL_CHARS],
+}
+
+impl TestState {
+    fn new(message: TestMessage) -> Self {
+        Self {
+            message,
+            good: 1,
+            expected: 1,
+            age_symbols: 0,
+            call: [0; CALL_CHARS],
+        }
+    }
+
+    fn set_call_char(&mut self, index: usize, c: u8) {
+        // Another character at a place: another station.
+        if self.call[index] != 0 && self.call[index] != c {
+            self.call = [0; CALL_CHARS];
+        }
+        self.call[index] = c;
+    }
+
+    /// The callsign as far as it came, with `?` for a character that is
+    /// missing; `None` before the first character.
+    pub fn call_text(&self) -> Option<String> {
+        let end = self.call.iter().position(|&c| c == CALL_END);
+        let last = self.call.iter().rposition(|&c| c != 0 && c != CALL_END);
+        let len = end.unwrap_or(last? + 1);
+        if len == 0 {
+            return None;
+        }
+        Some(
+            self.call[..len]
+                .iter()
+                .map(|&c| if c == 0 { '?' } else { char::from(c) })
+                .collect(),
+        )
+    }
+
+    /// The end mark came and no character is missing.
+    pub fn call_complete(&self) -> bool {
+        self.call
+            .iter()
+            .position(|&c| c == CALL_END)
+            .is_some_and(|end| end > 0 && self.call[..end].iter().all(|&c| c != 0))
+    }
 }
 
 /// One of the two carriers of the message.
@@ -308,9 +412,14 @@ impl TestCarrier {
                 match message.and_then(|m| m.1) {
                     Some(m) => {
                         s.good += 1;
-                        s.message = m;
                         s.age_symbols = 0;
                         self.misses = 0;
+                        // A character of the callsign: only the state gets it.
+                        if let Some((index, c)) = m.call_char() {
+                            s.set_call_char(index, c);
+                            return None;
+                        }
+                        s.message = m;
                         Some(m)
                     }
                     None => {
@@ -328,9 +437,13 @@ impl TestCarrier {
                 // Then the BPSK part must show in the points, or the same mode and
                 // depth must come one message later.
                 let (errors, m) = message?;
-                let m = m.filter(|_| errors <= 1)?;
+                // The lock starts with a mode message.
+                let m = m.filter(|m| errors <= 1 && m.call_char().is_none())?;
+                // The next mode message comes two messages later (a character of
+                // the callsign is between them).
                 let confirmed = self.candidate.is_some_and(|(c, age)| {
-                    age == MSG_SYMBOLS && (c.mode, c.depth) == (m.mode, m.depth)
+                    (age == MSG_SYMBOLS || age == 2 * MSG_SYMBOLS)
+                        && (c.mode, c.depth) == (m.mode, m.depth)
                 });
                 self.candidate = Some((m, 0));
                 if !confirmed && self.presence < 0.5 {
@@ -338,12 +451,7 @@ impl TestCarrier {
                 }
                 self.next = Some(MSG_SYMBOLS);
                 self.misses = 0;
-                self.state = Some(TestState {
-                    message: m,
-                    good: 1,
-                    expected: 1,
-                    age_symbols: 0,
-                });
+                self.state = Some(TestState::new(m));
                 Some(m)
             }
         }
@@ -380,7 +488,9 @@ pub const TUNE_HZ: [Real; 3] = [375.0, 1125.0, 1500.0];
 /// but with smooth steps between the symbols, which keeps the sidebands near
 /// the tones.
 pub struct TuneSignal {
+    /// The mode message, and the messages of the callsign: they alternate.
     message: [i8; MSG_SYMBOLS],
+    call: Vec<[i8; MSG_SYMBOLS]>,
     /// Samples in an OFDM symbol.
     symbol_len: usize,
     /// Number of the next OFDM symbol, and of the next sample.
@@ -394,11 +504,12 @@ pub struct TuneSignal {
 
 impl TuneSignal {
     /// `mode` and `depth` (the code, 0 to 3) go into the message; the frame
-    /// offset is 0.
+    /// offset is 0. Each second message has a character of `call`.
     pub fn new(
         layout: crate::params::Layout,
         mode: u8,
         depth: u8,
+        call: &str,
         dc_freq: Real,
         rms: Real,
     ) -> Self {
@@ -429,6 +540,9 @@ impl TuneSignal {
         let power = 3.0 + 2.0 * level() * level() * part;
         Self {
             message,
+            call: (0..TestMessage::call_messages(call))
+                .map(|i| TestMessage::call(call, i).symbols())
+                .collect(),
             symbol_len: layout.mode.symbol_len(),
             symbol: 0,
             sample: 0,
@@ -440,9 +554,17 @@ impl TuneSignal {
 
     /// Add one OFDM symbol period to `out`.
     pub fn push_symbol(&mut self, out: &mut Vec<f32>) {
-        let at = |n: usize| Real::from(self.message[n % MSG_SYMBOLS]);
+        // Message 0, 2, 4 ...: the mode; 1, 3, 5 ...: the callsign.
+        let at = |n: usize| {
+            let message = n / MSG_SYMBOLS;
+            Real::from(if message.is_multiple_of(2) {
+                self.message[n % MSG_SYMBOLS]
+            } else {
+                self.call[message / 2 % self.call.len()][n % MSG_SYMBOLS]
+            })
+        };
         let (before, a, after) = (
-            at(self.symbol + MSG_SYMBOLS - 1),
+            at(self.symbol.max(1) - 1),
             at(self.symbol),
             at(self.symbol + 1),
         );
@@ -481,8 +603,11 @@ impl TuneSignal {
 /// Samples between two values of the tune reader, and the length of its window.
 const TUNE_HOP: usize = 32;
 const TUNE_WINDOW: usize = 256;
-/// Values that the tune reader keeps: 5.2 s, three messages of the longest symbol.
-const TUNE_KEEP: usize = 7800;
+/// Values that the tune reader keeps: 7.8 s, more than four messages of the
+/// longest symbol.
+const TUNE_KEEP: usize = 11_700;
+/// Values that the reader needs for a try (2.6 s).
+const TUNE_START: usize = 3900;
 /// The phase reference is the mean of the middle tone over this number of
 /// values before and after.
 const TUNE_REF: usize = 16;
@@ -635,7 +760,7 @@ impl TuneReader {
                 self.y.pop_front();
             }
             self.since += 1;
-            if self.since >= TUNE_EVERY && self.y.len() >= TUNE_KEEP / 2 {
+            if self.since >= TUNE_EVERY && self.y.len() >= TUNE_START {
                 self.since = 0;
                 changed |= self.read();
             }
@@ -648,18 +773,20 @@ impl TuneReader {
         let before = self.state;
         let found = self.find();
         match found {
-            Some(message) => {
+            Some((message, chars)) => {
                 self.misses = 0;
-                let (good, expected) = match self.state {
-                    Some(s) if s.message == message => (s.good + 1, s.expected + 1),
-                    _ => (1, 1),
+                let mut state = match self.state {
+                    Some(s) if s.message == message => TestState {
+                        good: s.good + 1,
+                        expected: s.expected + 1,
+                        ..s
+                    },
+                    _ => TestState::new(message),
                 };
-                self.state = Some(TestState {
-                    message,
-                    good,
-                    expected,
-                    age_symbols: 0,
-                });
+                for (index, c) in chars {
+                    state.set_call_char(index, c);
+                }
+                self.state = Some(state);
             }
             None => {
                 self.misses += 1;
@@ -674,7 +801,8 @@ impl TuneReader {
         self.state != before
     }
 
-    fn find(&mut self) -> Option<TestMessage> {
+    /// The mode message, and the characters of the callsign.
+    fn find(&mut self) -> Option<(TestMessage, Vec<(usize, u8)>)> {
         let n = self.y.len();
         // The mean of each tone against the middle one: the message has no mean.
         let mut mean = [Cplx::new(0.0, 0.0); 2];
@@ -730,12 +858,9 @@ impl TuneReader {
         }
         let count = (n as Real / len) as usize - 1;
         let cells: Vec<Cplx> = (0..count).map(|i| symbol(len, start, i)).collect();
-        // The message repeats: add its copies, for each place where it can start.
-        let found = (0..MSG_SYMBOLS.min(count)).find_map(|p| {
-            let mut sum = [0.0; MSG_SYMBOLS];
-            for (i, c) in cells[p..].iter().enumerate() {
-                sum[i % MSG_SYMBOLS] += c.im;
-            }
+        // The mode message comes each second message: add its copies, for each
+        // place where it can start.
+        let parse = |sum: &[Real]| -> Option<TestMessage> {
             let bits: Vec<u8> = (0..MSG_BITS)
                 .map(|j| u8::from(sum[2 * j] < sum[2 * j + 1]))
                 .collect();
@@ -743,20 +868,43 @@ impl TuneReader {
                 (0, m) => m,
                 _ => None,
             }
+        };
+        let period = 2 * MSG_SYMBOLS;
+        let mut chars = Vec::new();
+        let found = (0..period.min(count.saturating_sub(MSG_SYMBOLS - 1))).find_map(|p| {
+            let mut sum = [0.0; MSG_SYMBOLS];
+            for copy in cells[p..].chunks(period) {
+                // Complete copies only.
+                if copy.len() >= MSG_SYMBOLS {
+                    for (s, c) in sum.iter_mut().zip(copy) {
+                        *s += c.im;
+                    }
+                }
+            }
+            let m = parse(&sum).filter(|m| m.call_char().is_none())?;
+            // The messages between the copies: characters of the callsign.
+            let first = (p + MSG_SYMBOLS) % period;
+            for slot in cells[first..].chunks(period) {
+                if slot.len() >= MSG_SYMBOLS {
+                    let im: Vec<Real> = slot[..MSG_SYMBOLS].iter().map(|c| c.im).collect();
+                    chars.extend(parse(&im).and_then(|m| m.call_char()));
+                }
+            }
+            Some(m)
         });
         // The first message: the same one in two tries, one after the other.
         let known = self.state.is_some_and(|s| Some(s.message) == found);
         let again = found.is_some() && self.candidate == found;
         self.candidate = found;
         let found = found.filter(|_| known || again);
-        found?;
+        let found = found?;
         self.points = cells
             .iter()
             .rev()
             .take(2 * MSG_SYMBOLS)
             .map(|c| Cplx::new(c.im, c.re - 1.0) / level())
             .collect();
-        found
+        Some((found, chars))
     }
 }
 

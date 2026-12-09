@@ -495,6 +495,12 @@ impl App {
                             ))
                             .color(TEXT),
                         );
+                        if let Some(call) = t.call_text() {
+                            ui.label(
+                                RichText::new(format!("callsign {call}"))
+                                    .color(if t.call_complete() { GOOD } else { TEXT }),
+                            );
+                        }
                         ui.label(
                             RichText::new(format!("messages {} of {}", t.good, t.expected))
                                 .color(TEXT),
