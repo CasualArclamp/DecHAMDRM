@@ -307,15 +307,18 @@ pub const MAKER_EXE: &str = if cfg!(windows) {
     "rnei-maker"
 };
 
-/// Start the RNEI maker, with this `.rnei` file if there is one.
+/// Start the RNEI maker (github.com/CasualArclamp/RNEI-Maker), with this `.rnei`
+/// file if there is one.
 pub fn start_maker(file: Option<&Path>) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name(MAKER_EXE);
     let mut c = std::process::Command::new(&exe);
-    if let Some(f) = file {
-        c.arg(f);
-    }
+    // A new file starts with the DecHAMDRM settings; a .rnei file says its own modem.
+    match file {
+        Some(f) => c.arg(f),
+        None => c.args(["--modem", "hamdrm"]),
+    };
     c.spawn()
         .map(|_| ())
         .map_err(|e| format!("cannot start {}: {e}", exe.display()))
