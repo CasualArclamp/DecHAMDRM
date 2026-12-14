@@ -322,12 +322,34 @@ impl FileSender {
     }
 }
 
-/// The transfer that a block belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Key {
-    id: u8,
-    object_len: usize,
+/// The transfer that a block belongs to: the sender's number for the file and
+/// the length of its object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key {
+    pub id: u8,
+    pub object_len: usize,
 }
+
+impl Block {
+    /// The transfer of a symbol block.
+    pub fn key(&self) -> Option<Key> {
+        match self {
+            Block::Symbol { id, object_len, .. } => Some(Key {
+                id: *id,
+                object_len: *object_len,
+            }),
+            Block::Request { .. } => None,
+        }
+    }
+}
+
+/// Transfers in progress that a receiver keeps at most. A carousel sends pass 1
+/// of every file, then pass 2 of every file: the symbols of pass 1 must still be
+/// there when pass 2 of the same file comes. The oldest transfer goes first.
+pub const LIVE_TRANSFERS: usize = 16;
+/// Complete transfers that a receiver remembers, so that their later blocks
+/// (the next pass of a carousel) do not start them again.
+const DONE_KEPT: usize = 64;
 
 /// What [`FileReceiver::push`] reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,15 +362,31 @@ pub enum FileEvent {
     Failed,
 }
 
-/// Collects the blocks of a transfer and gives the file.
-#[derive(Debug, Default)]
-pub struct FileReceiver {
-    key: Option<Key>,
-    dec: Option<Decoder>,
-    /// The transfer that is complete: its later blocks are not a new transfer.
-    done: Option<Key>,
+/// One transfer in progress.
+#[derive(Debug)]
+struct Transfer {
+    key: Key,
+    dec: Decoder,
     good: usize,
     lost: usize,
+    /// The first source symbol (ESI 0), once it came: the front of the object,
+    /// with the name of the file.
+    front: Option<Vec<u8>>,
+}
+
+/// Collects the blocks of the transfers and gives the files.
+///
+/// Several transfers can be in progress at one time ([`LIVE_TRANSFERS`]). The
+/// newest transfer that sent a block is the *current* one: [`Self::progress`],
+/// [`Self::blocks`] and [`Self::request`] are about it, and a lost block counts
+/// against it (a block that does not decode does not tell its transfer).
+#[derive(Debug, Default)]
+pub struct FileReceiver {
+    /// Oldest first.
+    live: Vec<Transfer>,
+    current: Option<Key>,
+    /// Complete transfers, oldest first.
+    done: std::collections::VecDeque<Key>,
 }
 
 impl FileReceiver {
@@ -356,14 +394,31 @@ impl FileReceiver {
         Self::default()
     }
 
-    /// (independent symbols, necessary symbols) of the transfer in progress.
-    pub fn progress(&self) -> Option<(usize, usize)> {
-        self.dec.as_ref().map(|d| (d.rank(), d.k()))
+    fn current(&self) -> Option<&Transfer> {
+        let key = self.current?;
+        self.live.iter().find(|t| t.key == key)
     }
 
-    /// (good blocks, lost blocks) since the transfer started.
+    /// The transfer of the newest good block, if it is in progress or complete.
+    pub fn current_key(&self) -> Option<Key> {
+        self.current
+    }
+
+    /// (independent symbols, necessary symbols) of the current transfer.
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        self.current().map(|t| (t.dec.rank(), t.dec.k()))
+    }
+
+    /// (good blocks, lost blocks) since the current transfer started.
     pub fn blocks(&self) -> (usize, usize) {
-        (self.good, self.lost)
+        self.current().map_or((0, 0), |t| (t.good, t.lost))
+    }
+
+    /// The name of the file of transfer `key`, if its first source symbol came
+    /// and holds all of the name.
+    pub fn name(&self, key: Key) -> Option<String> {
+        let t = self.live.iter().find(|t| t.key == key)?;
+        name_in_front(t.front.as_deref()?)
     }
 
     /// One block of a group: its payload, or `None` if it did not decode.
@@ -375,41 +430,60 @@ impl FileReceiver {
             symbols,
         }) = block.and_then(Block::parse)
         else {
-            if self.dec.is_some() {
-                self.lost += 1;
+            let key = self.current;
+            if let Some(t) = self.live.iter_mut().find(|t| Some(t.key) == key) {
+                t.lost += 1;
             }
             return None;
         };
         let key = Key { id, object_len };
-        if self.done == Some(key) {
+        if self.done.contains(&key) {
+            self.current = Some(key);
             return None;
         }
         let t = symbol_bytes(object_len);
         let mut event = None;
-        if self.key != Some(key) {
-            let k = object_len.div_ceil(t);
-            if object_len < 5 || k > MAX_SYMBOLS {
-                return None;
+        let at = match self.live.iter().position(|x| x.key == key) {
+            Some(i) => i,
+            None => {
+                let k = object_len.div_ceil(t);
+                if object_len < 5 || k > MAX_SYMBOLS {
+                    return None;
+                }
+                let dec = Decoder::new(k, t)?;
+                if self.live.len() == LIVE_TRANSFERS {
+                    self.live.remove(0);
+                }
+                self.live.push(Transfer {
+                    key,
+                    dec,
+                    good: 0,
+                    lost: 0,
+                    front: None,
+                });
+                event = Some(FileEvent::Started { id, symbols: k });
+                self.live.len() - 1
             }
-            self.dec = Decoder::new(k, t);
-            self.dec.as_ref()?;
-            self.key = Some(key);
-            self.done = None;
-            (self.good, self.lost) = (0, 0);
-            event = Some(FileEvent::Started { id, symbols: k });
-        }
-        self.good += 1;
-        let dec = self.dec.as_mut()?;
+        };
+        self.current = Some(key);
+        let tr = &mut self.live[at];
+        tr.good += 1;
         for (i, symbol) in symbols.chunks_exact(t).enumerate() {
-            dec.push(esi.wrapping_add(i as u16), symbol);
+            let e = esi.wrapping_add(i as u16);
+            if e == 0 {
+                tr.front = Some(symbol.to_vec());
+            }
+            tr.dec.push(e, symbol);
         }
-        if let Some(mut object) = dec.object() {
+        if let Some(mut object) = tr.dec.object() {
             object.truncate(object_len);
-            self.dec = None;
-            self.key = None;
+            self.live.remove(at);
             event = Some(match SuperFile::from_object(&object) {
                 Some(f) => {
-                    self.done = Some(key);
+                    if self.done.len() == DONE_KEPT {
+                        self.done.pop_front();
+                    }
+                    self.done.push_back(key);
                     FileEvent::Done(f)
                 }
                 None => FileEvent::Failed,
@@ -419,24 +493,37 @@ impl FileReceiver {
     }
 
     /// The block (of `block_bytes` bytes) that asks the sender for the symbols
-    /// that are still necessary, with a margin for the share of blocks that were
-    /// lost so far, plus one. `None` if no transfer is in progress.
+    /// that the current transfer still needs, with a margin for the share of
+    /// blocks that were lost so far, plus one. `None` if no transfer is in
+    /// progress.
     pub fn request(&self, block_bytes: usize) -> Option<Vec<u8>> {
-        let (key, dec) = (self.key?, self.dec.as_ref()?);
-        let seen = (self.good + self.lost).max(1);
+        let tr = self.current()?;
+        let seen = (tr.good + tr.lost).max(1);
         // Symbols to send so that `missing` of them arrive, at the loss so far (at
         // most 3 of 4).
-        let pass = (self.good as f64 / seen as f64).max(0.25);
-        let count = (dec.missing() as f64 / pass).ceil() as usize + 1;
+        let pass = (tr.good as f64 / seen as f64).max(0.25);
+        let count = (tr.dec.missing() as f64 / pass).ceil() as usize + 1;
         Some(
             Block::Request {
-                id: key.id,
-                object_len: key.object_len,
+                id: tr.key.id,
+                object_len: tr.key.object_len,
                 count: count.min(usize::from(u16::MAX)) as u16,
             }
             .to_bytes(block_bytes),
         )
     }
+}
+
+/// The file name at the front of an object ([`SuperFile::to_object`]), if the
+/// front is long enough to hold all of it.
+fn name_in_front(front: &[u8]) -> Option<String> {
+    let (at, len) = if front.get(..2) == Some(&[0, PACKED_MARK]) {
+        (10, usize::from(*front.get(9)?))
+    } else {
+        (1, usize::from(*front.first()?))
+    };
+    let name = std::str::from_utf8(front.get(at..at + len)?).ok()?;
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 #[cfg(test)]
@@ -626,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_transfer_replaces_the_old_one() {
+    fn a_new_transfer_becomes_the_current_one() {
         let (a, b) = (file(3000), file(4000));
         let mut ta = FileSender::new(&a, 1).unwrap();
         let mut tb = FileSender::new(&b, 2).unwrap();
@@ -642,6 +729,65 @@ mod tests {
             }
         }
         assert_eq!(done, Some(b));
+    }
+
+    /// A carousel: pass 1 of two files with half of the blocks lost, then pass 2
+    /// of each. The symbols of pass 1 still count in pass 2.
+    #[test]
+    fn a_carousel_keeps_the_symbols_of_the_first_pass() {
+        let files = [file(3000), file(5000)];
+        let mut tx: Vec<FileSender> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| FileSender::new(f, i as u8 + 1).unwrap())
+            .collect();
+        let mut rx = FileReceiver::new();
+        // Pass 1: each file once (k symbols), every second block lost.
+        for t in tx.iter_mut() {
+            for i in 0..t.symbols().div_ceil(3) {
+                let b = t.next_block(384);
+                if let Some(FileEvent::Done(_)) = rx.push((i % 2 == 0).then_some(&b[..])) {
+                    panic!("half of pass 1 is not enough");
+                }
+            }
+        }
+        // The name is known from the first source symbol.
+        let key = Key {
+            id: 1,
+            object_len: files[0].to_object().len(),
+        };
+        assert_eq!(rx.name(key).as_deref(), Some("picture.jp2"));
+        // Pass 2: half of each file again (new symbols), nothing lost.
+        let mut done = Vec::new();
+        for t in tx.iter_mut() {
+            for _ in 0..t.symbols().div_ceil(6) + 1 {
+                if let Some(FileEvent::Done(f)) = rx.push(Some(&t.next_block(384))) {
+                    done.push(f);
+                }
+            }
+        }
+        assert_eq!(done, files);
+        // A third pass does not start a complete file again.
+        assert_eq!(rx.push(Some(&tx[0].next_block(384))), None);
+    }
+
+    #[test]
+    fn the_name_of_a_compressed_file_is_in_its_front() {
+        let f = SuperFile {
+            name: "RNEI31.html".into(),
+            data: b"<p>radiogram</p>".repeat(300),
+        };
+        let (o, m) = f.to_object_with();
+        assert!(m.is_some());
+        assert_eq!(
+            name_in_front(&o[..o.len().min(125)]).as_deref(),
+            Some("RNEI31.html")
+        );
+        assert_eq!(
+            name_in_front(&f.plain_object()[..125]).as_deref(),
+            Some("RNEI31.html")
+        );
+        assert_eq!(name_in_front(&[40, b'a']), None);
     }
 
     #[test]

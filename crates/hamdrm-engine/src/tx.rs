@@ -235,6 +235,43 @@ impl TxJob {
         Self::of_frames(s, tx, f)
     }
 
+    /// A carousel of HamDRM files: all files, `passes` times. Each pass sends the
+    /// same MOT objects (the transport id comes from the name), so a receiver adds
+    /// the segments of a later pass to those it has. Only the first pass has the
+    /// lead-in.
+    pub fn file_passes(files: &[(String, Vec<u8>)], s: &TxSettings, passes: usize) -> Self {
+        let tx = Self::transmitter(s);
+        let out: Vec<OutFile> = files
+            .iter()
+            .map(|(n, d)| OutFile {
+                name: n.clone(),
+                data: d.clone(),
+            })
+            .collect();
+        let mut all = Vec::new();
+        for pass in 0..passes.max(1) {
+            let cfg = SendConfig {
+                packet_len: tx.packet_len(),
+                packet_id: 0,
+                rs_level: s.rs,
+                lead_in: if pass == 0 { s.lead_in } else { 0 },
+            };
+            all.extend(frames(&out, &cfg));
+        }
+        Self::of_frames(s, tx, all)
+    }
+
+    /// The job with `audio` (a waterfall text) before its own sound, after the
+    /// silence at the start.
+    pub fn with_prefix(mut self, audio: Vec<f32>) -> Self {
+        // A short pause between the text and the signal.
+        let gap = SILENCE / 2;
+        self.total += audio.len() + gap;
+        self.buf.extend(audio);
+        self.buf.resize(self.buf.len() + gap, 0.0);
+        self
+    }
+
     /// A BSR is sent twice, plain (EasyDRF `Dialog.cpp:2504-2512`).
     pub fn bsr(req: &BsrRequest, s: &TxSettings) -> Self {
         let tx = Self::transmitter(s);
