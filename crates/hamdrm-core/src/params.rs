@@ -53,7 +53,7 @@ impl Guard {
     ];
 
     /// Tg/Tu as (numerator, denominator); `None` for `Standard`.
-    const fn ratio(self) -> Option<(usize, usize)> {
+    pub const fn ratio(self) -> Option<(usize, usize)> {
         match self {
             Self::Standard => None,
             Self::Quarter => Some((1, 4)),

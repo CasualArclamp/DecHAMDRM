@@ -13,6 +13,7 @@ mod chantab;
 mod plots;
 mod prefs;
 mod progressive;
+mod rneiui;
 mod rxcard;
 mod theme;
 mod transcode;
@@ -41,6 +42,7 @@ struct Shot {
 #[derive(PartialEq, Clone, Copy)]
 enum CentreTab {
     Picture,
+    Report,
     Channel,
 }
 
@@ -57,7 +59,7 @@ struct Jp2Window {
     error: Option<String>,
 }
 
-struct App {
+pub struct App {
     engine: Engine,
     view: View,
     prefs: Prefs,
@@ -106,6 +108,10 @@ struct App {
     /// Test: print the frames in each second (start of the second, frames).
     fps: Option<(Instant, u32)>,
     shot: Option<Shot>,
+    /// The Carousel kind of the transmit panel, and its `.rnei` file.
+    carousel_on: bool,
+    carousel: Option<rneiui::Carousel>,
+    maker_error: Option<String>,
 }
 
 /// A picture shown while it is still arriving.
@@ -969,11 +975,12 @@ impl App {
         heading(ui, "Transmit");
         let busy = self.view.tx.is_some();
         ui.horizontal(|ui| {
-            // 0 HamDRM, 1 SuperHAMDRM, 2 SuperTEST.
-            let mut kind = match (self.prefs.super_on, self.prefs.super_test) {
-                (false, _) => 0,
-                (true, false) => 1,
-                (true, true) => 2,
+            // 0 HamDRM, 1 SuperHAMDRM, 2 SuperTEST, 3 Carousel.
+            let mut kind = match (self.carousel_on, self.prefs.super_on, self.prefs.super_test) {
+                (true, _, _) => 3,
+                (false, false, _) => 0,
+                (false, true, false) => 1,
+                (false, true, true) => 2,
             };
             ui.selectable_value(&mut kind, 0, "HamDRM")
                 .on_hover_text("The modes of EasyPal, EasyDRF and QSSTV.");
@@ -988,11 +995,21 @@ impl App {
                         + "group timing; 30 bits each 1.6 s) on the 725 and 1850 Hz pilots, and "
                         + "a FAC in BPSK. The tones of the pilots stay. See the TEST constellation.",
                 );
-            self.prefs.super_on = kind != 0;
-            self.prefs.super_test = kind == 2;
+            ui.selectable_value(&mut kind, 3, "Carousel").on_hover_text(
+                "Sends a .rnei file: a radiogram page and its pictures, all files in \
+                 pass 1, then all files again in pass 2. The file holds the mode.",
+            );
+            self.carousel_on = kind == 3;
+            if kind != 3 {
+                self.prefs.super_on = kind != 0;
+                self.prefs.super_test = kind == 2;
+            }
         });
-        let sup_on = self.prefs.super_on;
-        egui::Grid::new("txset")
+        if self.carousel_on {
+            self.carousel_tx(ui, busy);
+        } else {
+            let sup_on = self.prefs.super_on;
+            egui::Grid::new("txset")
             .num_columns(2)
             .spacing([8.0, 4.0])
             .show(ui, |ui| {
@@ -1074,114 +1091,114 @@ impl App {
                 ui.add(egui::Slider::new(&mut self.prefs.lead_in, 0..=24).suffix(" seg"));
                 ui.end_row();
             });
-        let s = self.settings();
-        let sup = self.super_settings();
-        if sup_on {
-            self.ladder(ui, &s);
-        } else {
-            let bytes = hamdrm_engine::frame_bytes(&s.msc);
-            ui.label(
-                RichText::new(format!(
-                    "{} bytes / 400 ms  ≈ {:.0} bit/s",
-                    bytes,
-                    (bytes - 14) as f64 * 8.0 / 0.4
-                ))
-                .color(DIM),
-            );
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button("Add files…").clicked()
-                && let Some(f) = rfd::FileDialog::new().pick_files()
-            {
-                self.queue.extend(f);
-            }
-            if ui.button("Picture → JP2…").clicked()
-                && let Some(f) = rfd::FileDialog::new()
-                    .add_filter(
-                        "Pictures",
-                        &["jpg", "jpeg", "png", "bmp", "gif", "webp", "jp2", "j2k"],
-                    )
-                    .pick_file()
-            {
-                self.open_transcoder(&f);
-            }
-            if ui.button("Clear").clicked() {
-                self.queue.clear();
-            }
-        });
-        for q in &self.queue {
-            let size = std::fs::metadata(q).map(|m| m.len()).unwrap_or(0);
-            let text = if sup_on {
-                let name = file_label(q);
-                // The size after compression: found one time for each file.
-                let packed = match self.packed.get(q) {
-                    Some(&(of, p)) if of == size => p,
-                    _ => {
-                        let p = hamdrm_engine::super_packed_size(q).unwrap_or(size as usize);
-                        self.packed.insert(q.clone(), (size, p));
-                        p
-                    }
-                };
-                let bytes = if packed < size as usize {
-                    format!("{size} B as {packed} B")
-                } else {
-                    format!("{size} B")
-                };
-                match hamdrm_engine::super_estimate(&s, &sup, packed, name.len()) {
-                    Some((k, secs)) => format!("{name}  {bytes}  {k} parts  ~{secs:.0} s"),
-                    None => format!("{name}  {size} B"),
-                }
+            let s = self.settings();
+            let sup = self.super_settings();
+            if sup_on {
+                self.ladder(ui, &s);
             } else {
-                let secs = hamdrm_engine::estimate_seconds(&s, size as usize);
-                format!("{}  {} B  ~{secs:.0} s", file_label(q), size)
-            };
-            ui.label(RichText::new(text).color(TEXT));
-        }
-        if self.queue.is_empty() {
-            ui.label(RichText::new("drop files here or add them").color(FAINT));
-        }
-        ui.horizontal(|ui| {
-            if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() {
-                self.engine.send(Command::StopTx);
-                self.tuning = false;
+                let bytes = hamdrm_engine::frame_bytes(&s.msc);
+                ui.label(
+                    RichText::new(format!(
+                        "{} bytes / 400 ms  ≈ {:.0} bit/s",
+                        bytes,
+                        (bytes - 14) as f64 * 8.0 / 0.4
+                    ))
+                    .color(DIM),
+                );
             }
-            if ui.toggle_value(&mut self.tuning, "Tune").changed() {
-                let sup = self.prefs.super_on.then(|| self.super_settings());
-                self.engine.send(Command::Tune(self.tuning, s.clone(), sup));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Add files…").clicked()
+                    && let Some(f) = rfd::FileDialog::new().pick_files()
+                {
+                    self.queue.extend(f);
+                }
+                if ui.button("Picture → JP2…").clicked()
+                    && let Some(f) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Pictures",
+                            &["jpg", "jpeg", "png", "bmp", "gif", "webp", "jp2", "j2k"],
+                        )
+                        .pick_file()
+                {
+                    self.open_transcoder(&f);
+                }
+                if ui.button("Clear").clicked() {
+                    self.queue.clear();
+                }
+            });
+            for q in &self.queue {
+                let size = std::fs::metadata(q).map(|m| m.len()).unwrap_or(0);
+                let text = if sup_on {
+                    let name = file_label(q);
+                    // The size after compression: found one time for each file.
+                    let packed = match self.packed.get(q) {
+                        Some(&(of, p)) if of == size => p,
+                        _ => {
+                            let p = hamdrm_engine::super_packed_size(q).unwrap_or(size as usize);
+                            self.packed.insert(q.clone(), (size, p));
+                            p
+                        }
+                    };
+                    let bytes = if packed < size as usize {
+                        format!("{size} B as {packed} B")
+                    } else {
+                        format!("{size} B")
+                    };
+                    match hamdrm_engine::super_estimate(&s, &sup, packed, name.len()) {
+                        Some((k, secs)) => format!("{name}  {bytes}  {k} parts  ~{secs:.0} s"),
+                        None => format!("{name}  {size} B"),
+                    }
+                } else {
+                    let secs = hamdrm_engine::estimate_seconds(&s, size as usize);
+                    format!("{}  {} B  ~{secs:.0} s", file_label(q), size)
+                };
+                ui.label(RichText::new(text).color(TEXT));
             }
-            let to_file = ui
-                .add_enabled(
-                    !busy && !self.queue.is_empty(),
-                    egui::Button::new("TX to file…"),
-                )
-                .on_hover_text(
-                    "Writes the transmission of the queue into a WAV file (48 kHz, \
- \
-                     mono). Nothing goes to the sound output and nothing is keyed.",
-                )
-                .on_disabled_hover_text("Add a file first.");
-            if to_file.clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("WAV", &["wav"])
-                    .set_file_name("dechamdrm-tx.wav")
-                    .save_file()
-            {
-                self.send_queue(Some(path));
-            }
-        });
-        if sup_on && let Some(sent) = self.view.super_sent.clone() {
-            // A repeat: new blocks of the last file. A request sets the number.
-            if let Some(n) = sent.requested
-                && self.more_seen != sent.requested
-            {
-                self.more_blocks = n;
-            }
-            self.more_seen = sent.requested;
-            if self.more_blocks == 0 {
-                self.more_blocks = sent.symbols.div_ceil(4).max(1);
+            if self.queue.is_empty() {
+                ui.label(RichText::new("drop files here or add them").color(FAINT));
             }
             ui.horizontal(|ui| {
+                if ui.add_enabled(busy, egui::Button::new("Stop")).clicked() {
+                    self.engine.send(Command::StopTx);
+                    self.tuning = false;
+                }
+                if ui.toggle_value(&mut self.tuning, "Tune").changed() {
+                    let sup = self.prefs.super_on.then(|| self.super_settings());
+                    self.engine.send(Command::Tune(self.tuning, s.clone(), sup));
+                }
+                let to_file = ui
+                    .add_enabled(
+                        !busy && !self.queue.is_empty(),
+                        egui::Button::new("TX to file…"),
+                    )
+                    .on_hover_text(
+                        "Writes the transmission of the queue into a WAV file (48 kHz, \
+ \
+                     mono). Nothing goes to the sound output and nothing is keyed.",
+                    )
+                    .on_disabled_hover_text("Add a file first.");
+                if to_file.clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("WAV", &["wav"])
+                        .set_file_name("dechamdrm-tx.wav")
+                        .save_file()
+                {
+                    self.send_queue(Some(path));
+                }
+            });
+            if sup_on && let Some(sent) = self.view.super_sent.clone() {
+                // A repeat: new blocks of the last file. A request sets the number.
+                if let Some(n) = sent.requested
+                    && self.more_seen != sent.requested
+                {
+                    self.more_blocks = n;
+                }
+                self.more_seen = sent.requested;
+                if self.more_blocks == 0 {
+                    self.more_blocks = sent.symbols.div_ceil(4).max(1);
+                }
+                ui.horizontal(|ui| {
                 ui.add(
                     egui::DragValue::new(&mut self.more_blocks)
                         .range(1..=4096)
@@ -1201,7 +1218,9 @@ impl App {
                     ui.label(RichText::new(format!("request: {n}")).color(AMBER));
                 }
             });
+            }
         }
+        let s = self.settings();
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.id_text)
@@ -1251,6 +1270,8 @@ impl App {
         let voice = self.prefs.tx_voice;
         let ready = if voice {
             !neural_missing
+        } else if self.carousel_on {
+            self.carousel_ready()
         } else {
             !self.queue.is_empty()
         };
@@ -1279,6 +1300,8 @@ impl App {
             .inner
             .on_disabled_hover_text(if voice {
                 "The neural voice weights are not downloaded (Settings)."
+            } else if self.carousel_on {
+                "Open a .rnei file first."
             } else {
                 "Add a file first."
             });
@@ -1296,6 +1319,8 @@ impl App {
                 self.voice_since = None;
                 self.engine
                     .send(Command::Voice(true, s.clone(), self.prefs.voice));
+            } else if self.carousel_on {
+                self.send_carousel(None);
             } else {
                 self.send_queue(None);
             }
@@ -1933,7 +1958,11 @@ impl eframe::App for App {
         {
             self.send_after = None;
             let to = self.send_to.take();
-            self.send_queue(to);
+            if self.carousel_on {
+                self.send_carousel(to);
+            } else {
+                self.send_queue(to);
+            }
         }
         if let Some((t, n)) = &mut self.fps {
             *n += 1;
@@ -1958,7 +1987,14 @@ impl eframe::App for App {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        self.queue.extend(dropped);
+        // A dropped .rnei file goes to the Carousel kind, the others to the queue.
+        for f in dropped {
+            if rneiui::is_rnei(&f) {
+                self.load_carousel(&f);
+            } else {
+                self.queue.push(f);
+            }
+        }
         let plain = |fill: Color32, m: i8| Frame::new().fill(fill).inner_margin(Margin::same(m));
         egui::Panel::top("top")
             .frame(plain(PANEL, 6))
@@ -1991,10 +2027,20 @@ impl eframe::App for App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.centre_tab, CentreTab::Picture, "Picture");
+                    ui.selectable_value(&mut self.centre_tab, CentreTab::Report, "Report")
+                        .on_hover_text("The numbers of each received file.");
                     ui.selectable_value(&mut self.centre_tab, CentreTab::Channel, "Channel");
                 });
                 match self.centre_tab {
                     CentreTab::Picture => self.viewer(ui, &ctx),
+                    CentreTab::Report => {
+                        if let rneiui::ReportAction::Open(p) =
+                            rneiui::report_tab(ui, &self.view.report, &self.prefs.out_dir)
+                            && let Err(e) = open_path(&p)
+                        {
+                            self.maker_error = Some(format!("{}: {e}", p.display()));
+                        }
+                    }
                     CentreTab::Channel => chantab::show(
                         ui,
                         &self.view.chain,
@@ -2147,7 +2193,8 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let mut args = std::env::args().skip(1);
-    let mut start_channel = false;
+    let mut start_tab = CentreTab::Picture;
+    let mut tx_rnei: Option<PathBuf> = None;
     let mut jp2_arg: Option<PathBuf> = None;
     let mut jp2_quality: Option<u32> = None;
     let (mut tx_qam, mut tx_prot): (Option<String>, Option<u8>) = (None, None);
@@ -2171,7 +2218,14 @@ fn main() -> eframe::Result {
             "--speed" => speed = args.next().and_then(|v| v.parse().ok()).unwrap_or(1.0),
             "--out-dir" => out_dir = args.next().map(PathBuf::from),
             "--screenshot" => shot_path = args.next().map(PathBuf::from),
-            "--tab" => start_channel = args.next().as_deref() == Some("channel"),
+            "--tab" => {
+                start_tab = match args.next().as_deref() {
+                    Some("channel") => CentreTab::Channel,
+                    Some("report") => CentreTab::Report,
+                    _ => CentreTab::Picture,
+                }
+            }
+            "--tx-file" => tx_rnei = args.next().map(PathBuf::from),
             "--jp2" => jp2_arg = args.next().map(PathBuf::from),
             "--jp2-quality" => jp2_quality = args.next().and_then(|v| v.parse().ok()),
             "--after" => after = args.next().and_then(|v| v.parse().ok()).unwrap_or(10.0),
@@ -2302,11 +2356,7 @@ fn main() -> eframe::Result {
                 packed: Default::default(),
                 palette: palette(),
                 fading_tex: None,
-                centre_tab: if start_channel {
-                    CentreTab::Channel
-                } else {
-                    CentreTab::Picture
-                },
+                centre_tab: start_tab,
                 voice_on: false,
                 voice_since: None,
                 downloading: None,
@@ -2328,6 +2378,9 @@ fn main() -> eframe::Result {
                 ports: Vec::new(),
                 started: Instant::now(),
                 send_after,
+                carousel_on: false,
+                carousel: None,
+                maker_error: None,
                 send_to,
                 fps: fps.then(|| (Instant::now(), 0)),
                 shot: shot_path.map(|path| Shot {
@@ -2341,6 +2394,9 @@ fn main() -> eframe::Result {
             }
             if let Some(p) = &jp2_arg {
                 app.open_transcoder(p);
+            }
+            if let Some(p) = &tx_rnei {
+                app.load_carousel(p);
             }
             Ok(Box::new(app))
         }),

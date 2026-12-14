@@ -10,6 +10,7 @@ pub mod packet;
 pub mod receive;
 pub mod rs;
 pub mod rsfile;
+pub mod rxstats;
 pub mod send;
 pub mod superfile;
 

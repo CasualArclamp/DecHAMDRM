@@ -5,6 +5,7 @@
 //! while transmitting the receiver is paused and restarted afterwards.
 
 mod ftp;
+pub mod rnei;
 mod tx;
 mod waterfall;
 
@@ -25,6 +26,7 @@ pub fn threshold_db(mode: usize, layout: Layout) -> f64 {
     THRESHOLD_DB[mode.min(THRESHOLD_DB.len() - 1)]
         + 10.0 * (layout.num_carriers() as f64 / wide).log10()
 }
+pub use hamdrm_data::rxstats::{Kind as StatsKind, ReportRow};
 pub use tx::{SuperSettings, TxSettings};
 
 use decdsss_audio::{InputOptions, InputStream, OutputOptions, OutputStream};
@@ -124,6 +126,9 @@ pub enum Command {
     SendFiles(Vec<PathBuf>, TxSettings),
     /// Send files in a SuperHAMDRM mode, with the fountain code.
     SendSuperFiles(Vec<PathBuf>, TxSettings, SuperSettings),
+    /// Send the files of a `.rnei` file as a carousel, with its settings. The level
+    /// and the audio frequency come from the `TxSettings`.
+    SendBundle(Box<rnei::Bundle>, TxSettings),
     /// Send this number of new blocks of the last SuperHAMDRM file.
     SendSuperMore(usize, TxSettings, SuperSettings),
     /// Ask the sender of the SuperHAMDRM file in reception for more blocks, in the
@@ -318,6 +323,9 @@ pub struct View {
     /// The SuperHAMDRM receiver, once it gave a group.
     pub superrx: Option<SuperView>,
     pub super_sent: Option<SuperSentView>,
+    /// How well each file with a name was received, oldest first: the report
+    /// of a broadcast (`rnei::StatsKeeper`).
+    pub report: Vec<ReportRow>,
 }
 
 /// One branch of a diversity input.
@@ -493,6 +501,13 @@ struct Worker {
     neural_failed: bool,
     unsupported_voice_logged: bool,
     msc_cer: Option<f64>,
+    /// Reception statistics for radiogram pages, and the report.
+    stats: rnei::StatsKeeper,
+    /// Seconds of audio received so far (the time of the statistics).
+    audio_s: f64,
+    /// `audio_s` of the newest frame or group with data; the statistics say
+    /// that the station stopped 20 s after it.
+    last_data_s: Option<f64>,
     quit: bool,
 }
 
@@ -545,6 +560,9 @@ impl Worker {
             neural_failed: false,
             unsupported_voice_logged: false,
             msc_cer: None,
+            stats: rnei::StatsKeeper::new(&opts.out_dir),
+            audio_s: 0.0,
+            last_data_s: None,
             quit: false,
             opts,
             view,
@@ -799,6 +817,7 @@ impl Worker {
                 self.start_job(TxJob::files(&files, &s), what);
             }
             Command::SendSuperFiles(paths, s, sup) => self.send_super_files(&paths, &s, &sup),
+            Command::SendBundle(b, base) => self.send_bundle(&b, &base),
             Command::SendSuperMore(blocks, s, sup) => self.send_super_more(blocks, &s, &sup),
             Command::SendSuperRequest(s) => self.send_super_request(&s),
             Command::SendBsr(tid, s) => match self.files.bsr_for(tid) {
@@ -989,6 +1008,114 @@ impl Worker {
         self.start_job(job, what);
     }
 
+    /// The files of a `.rnei` file as a carousel: pass 1 of every file, then pass
+    /// 2 of every file, and so on.
+    fn send_bundle(&mut self, b: &rnei::Bundle, base: &TxSettings) {
+        if let Err(e) = b.check() {
+            self.log(format!(".rnei file: {e}"));
+            return;
+        }
+        let (s, sup) = b.settings(base);
+        let names: Vec<&str> = b.files.iter().map(|f| f.0.as_str()).collect();
+        let what = format!(
+            "carousel {} ({} passes): {}",
+            names.join(", "),
+            b.repeat,
+            b.summary()
+        );
+        let job = match sup {
+            None => {
+                for (name, data) in &b.files {
+                    let obj = hamdrm_data::send::object_for(
+                        &hamdrm_data::send::OutFile {
+                            name: name.clone(),
+                            data: data.clone(),
+                        },
+                        s.rs,
+                    );
+                    self.sent.push_back(Sent {
+                        name: name.clone(),
+                        data: data.clone(),
+                        tid: obj.tid,
+                    });
+                    while self.sent.len() > rnei::MAX_FILES {
+                        self.sent.pop_front();
+                    }
+                }
+                self.last_settings = s.clone();
+                Some(TxJob::file_passes(&b.files, &s, b.repeat))
+            }
+            Some(sup) => self.super_carousel(b, &s, &sup),
+        };
+        let Some(mut job) = job else {
+            return;
+        };
+        if b.wfid {
+            job = job.with_prefix(hamdrm_core::wftext::render(&b.call, s.dc_freq, s.rms));
+        }
+        self.start_job(job, what);
+    }
+
+    /// The job of a SuperHAMDRM carousel. Each file has its own sender (its own
+    /// transfer number); a later pass continues with new repair symbols.
+    fn super_carousel(
+        &mut self,
+        b: &rnei::Bundle,
+        s: &TxSettings,
+        sup: &SuperSettings,
+    ) -> Option<TxJob> {
+        let mut senders = Vec::new();
+        for (name, data) in &b.files {
+            let Some(groups) = rnei::super_pass_groups(s, sup, name, data) else {
+                self.log(format!(
+                    "{name} is too large, or the layout cannot carry the mode"
+                ));
+                return None;
+            };
+            self.sup_id = self.sup_id.wrapping_add(1);
+            let file = SuperFile {
+                name: name.clone(),
+                data: data.clone(),
+            };
+            let sender = FileSender::new(&file, self.sup_id)?;
+            if let (Some(m), len) = sender.packed() {
+                self.log(format!(
+                    "{name}: {} bytes go as {len} bytes ({})",
+                    data.len(),
+                    m.label()
+                ));
+            }
+            let view = SuperSentView {
+                name: name.clone(),
+                symbols: sender.symbols(),
+                sent: 0,
+                requested: None,
+            };
+            senders.push((Arc::new(Mutex::new(sender)), groups, view));
+        }
+        let mut sources: Vec<(tx::BlockSource, usize)> = Vec::new();
+        for _ in 0..b.repeat.max(1) {
+            for (sender, groups, _) in &senders {
+                let source = Arc::clone(sender);
+                sources.push((
+                    Box::new(move |bytes| source.lock().unwrap().next_block(bytes)),
+                    *groups,
+                ));
+            }
+        }
+        // One lead-in group at the start (the receiver locks in it).
+        if let Some(first) = sources.first_mut() {
+            first.1 += 1;
+        }
+        let job = TxJob::super_groups(sources, s, sup)?;
+        if self.job.is_none() {
+            // A request for more parts is about the last file.
+            self.sup_sent = senders.pop().map(|(sender, _, view)| (sender, view));
+            self.sup_request_at = None;
+        }
+        Some(job)
+    }
+
     fn send_super_more(&mut self, blocks: usize, s: &TxSettings, sup: &SuperSettings) {
         let block = sup.block(s);
         let Some((sender, view)) = self.sup_sent.as_mut() else {
@@ -1066,21 +1193,71 @@ impl Worker {
             ));
         }
         let mut blocks = self.sup_view.take().map(|v| v.blocks).unwrap_or_default();
+        self.last_data_s = Some(self.audio_s);
+        // Bytes of a block in this group, from a good one (they all have one size).
+        let block_bytes = g.blocks.iter().flatten().map(|b| b.len()).next();
+        let layout = Layout::new(
+            ofdm,
+            self.sup
+                .receiver()
+                .status()
+                .bandwidth
+                .unwrap_or(Bandwidth::Wide),
+        );
+        let meta = rnei::super_meta(self.heard.as_deref().unwrap_or(""), g.mode, layout);
+        let snr = self
+            .sup
+            .receiver()
+            .status()
+            .snr_db
+            .or(Some(g.snr_db).filter(|v| v.is_finite()));
         for b in &g.blocks {
             blocks.push_back(b.is_some());
+            let key = b
+                .as_deref()
+                .and_then(Block::parse)
+                .and_then(|x| x.key())
+                .or(self.sup_files.current_key());
             if let Some(req) = b.as_deref().and_then(Block::parse)
                 && matches!(req, Block::Request { .. })
             {
                 self.super_request(b.as_deref().unwrap_or_default());
             }
-            match self.sup_files.push(b.as_deref()) {
+            let event = self.sup_files.push(b.as_deref());
+            if let Some(key) = key {
+                let t = superfile::symbol_bytes(key.object_len);
+                let k = key.object_len.div_ceil(t);
+                let per = block_bytes
+                    .map_or(3, |n| superfile::symbols_per_block(key.object_len, n))
+                    .max(1);
+                let skey = rnei::super_key(key);
+                self.stats.book.blocks(
+                    &skey,
+                    &meta,
+                    self.audio_s,
+                    "",
+                    snr,
+                    &[b.is_some()],
+                    k.div_ceil(per),
+                );
+                if let Some(name) = self.sup_files.name(key) {
+                    self.stats.book.named(&skey, &name);
+                }
+            }
+            match event {
                 Some(superfile::FileEvent::Started { symbols, .. }) => {
                     self.log(format!("SuperHAMDRM file: {symbols} parts necessary"));
                 }
                 Some(superfile::FileEvent::Done(f)) => {
                     let (good, lost) = self.sup_files.blocks();
                     self.log(format!("file complete: {good} good blocks, {lost} lost"));
-                    self.save_file(f.name, &f.data, Some(format!("Super {}", g.mode)));
+                    let bytes = f.data.len();
+                    if let Some(disk) =
+                        self.save_file(f.name, &f.data, Some(format!("Super {}", g.mode)))
+                        && let Some(key) = key
+                    {
+                        self.stats.book.saved(&rnei::super_key(key), &disk, bytes);
+                    }
                 }
                 Some(superfile::FileEvent::Failed) => {
                     self.log("SuperHAMDRM file: bad CRC, starting again");
@@ -1128,9 +1305,11 @@ impl Worker {
         ));
     }
 
-    fn save_file(&mut self, name: String, data: &[u8], rs: Option<String>) {
+    /// Saves a received file. Returns its name on disk.
+    fn save_file(&mut self, name: String, data: &[u8], rs: Option<String>) -> Option<String> {
         let _ = std::fs::create_dir_all(&self.opts.out_dir);
-        let path = unique_path(&self.opts.out_dir, &name);
+        let path = unique_path(&self.opts.out_dir, &name, data);
+        let disk = file_name(&path);
         match std::fs::write(&path, data) {
             Ok(()) => {
                 self.log(format!("received {name} ({} bytes)", data.len()));
@@ -1142,9 +1321,24 @@ impl Worker {
                     rs,
                     bytes: data.len(),
                 });
+                Some(disk)
             }
-            Err(e) => self.log(format!("saving {name}: {e}")),
+            Err(e) => {
+                self.log(format!("saving {name}: {e}"));
+                None
+            }
         }
+    }
+
+    /// The statistics of HamDRM object `tid` after a new segment.
+    fn mot_stats(&mut self, tid: u16, name: &str) {
+        let status = match &self.div {
+            Some(d) => d.status(),
+            None => self.rx.status().clone(),
+        };
+        let call = self.heard.clone().unwrap_or_default();
+        self.stats
+            .mot(&self.files, tid, name, &call, &status, self.audio_s);
     }
 
     fn start_job(&mut self, job: TxJob, what: String) {
@@ -1335,6 +1529,8 @@ impl Worker {
             } => {
                 if *pos >= samples.len() {
                     self.view.lock().unwrap_or_else(|e| e.into_inner()).eof = true;
+                    // The end of the recording ends every transfer.
+                    self.stats.book.ended_all();
                     std::thread::sleep(Duration::from_millis(20));
                     return;
                 }
@@ -1362,6 +1558,7 @@ impl Worker {
             / block.len().max(1) as f64;
         self.input_db = 10.0 * (p + 1e-12).log10();
         self.wf.push(&block, &mut self.new_rows);
+        self.audio_s += block.len() as f64 / f64::from(RATE);
         for ev in self.rx.push(&block) {
             self.rx_event(ev);
         }
@@ -1465,6 +1662,7 @@ impl Worker {
                 v.eof = true;
                 drop(v);
                 events = div.flush();
+                self.stats.book.ended_all();
             } else {
                 drop(v);
                 std::thread::sleep(Duration::from_millis(20));
@@ -1512,6 +1710,7 @@ impl Worker {
             / block.len() as f64;
         self.input_db = 10.0 * (p + 1e-12).log10();
         self.wf.push(&block, &mut self.new_rows);
+        self.audio_s += block.len() as f64 / f64::from(RATE);
     }
 
     fn rx_event(&mut self, ev: ReceiverEvent) {
@@ -1565,7 +1764,16 @@ impl Worker {
         match self.service {
             Some((Service::Audio { coding, .. }, ext)) => self.voice_frame(bytes, coding, ext),
             _ => {
+                self.last_data_s = Some(self.audio_s);
                 for fe in self.files.push(Some(bytes)) {
+                    if let FileEvent::Progress {
+                        tid,
+                        name: Some(name),
+                        ..
+                    } = &fe
+                    {
+                        self.mot_stats(*tid, name);
+                    }
                     self.file_event(fe);
                 }
             }
@@ -1646,7 +1854,7 @@ impl Worker {
             Ok(data) => {
                 let _ = std::fs::create_dir_all(&self.opts.out_dir);
                 let safe = hamdrm_data::receive::sanitise(&name);
-                let path = unique_path(&self.opts.out_dir, &safe);
+                let path = unique_path(&self.opts.out_dir, &safe, &data);
                 match std::fs::write(&path, &data) {
                     Ok(()) => {
                         self.log(format!("fetched {safe} ({} bytes)", data.len()));
@@ -1679,7 +1887,17 @@ impl Worker {
             FileEvent::File { name, data, .. } if hybrid::is_hybrid_name(&name) => {
                 self.hybrid_pointer(name, &data);
             }
-            FileEvent::File { name, data, rs, .. } => self.save_file(name, &data, rs),
+            FileEvent::File {
+                tid,
+                name,
+                data,
+                rs,
+            } => {
+                let bytes = data.len();
+                if let Some(disk) = self.save_file(name, &data, rs) {
+                    self.stats.book.saved(&rnei::mot_key(tid), &disk, bytes);
+                }
+            }
             FileEvent::Bsr(req) => {
                 let ours = self
                     .sent
@@ -1926,7 +2144,17 @@ impl Worker {
                 partial,
             });
         }
+        // The station stopped: 20 s of audio with no data.
+        if self.last_data_s.is_some_and(|t| self.audio_s - t > 20.0) {
+            self.last_data_s = None;
+            self.stats.book.ended_all();
+        }
+        for e in self.stats.flush() {
+            self.log(format!("statistics file {e}"));
+        }
+        let report = self.stats.book.rows();
         let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        v.report = report;
         let acquiring = status.state == RxState::Acquisition;
         v.status = status;
         v.diversity = diversity;
@@ -1993,10 +2221,16 @@ fn file_name(p: &Path) -> String {
         .to_string()
 }
 
-/// `dir/name`, or `dir/name (2).ext` … if it exists.
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
+/// `dir/name`, or `dir/name (2).ext` … if it exists with other bytes. A file
+/// that is there with the same bytes keeps its name: a carousel sends a file
+/// again, and a page finds its pictures by name.
+fn unique_path(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
+    let same = |p: &Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.len() == data.len() as u64)
+            && std::fs::read(p).is_ok_and(|d| d == data)
+    };
     let p = dir.join(name);
-    if !p.exists() {
+    if !p.exists() || same(&p) {
         return p;
     }
     let (stem, ext) = match name.rsplit_once('.') {
@@ -2005,7 +2239,7 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     };
     (2..)
         .map(|i| dir.join(format!("{stem} ({i}){ext}")))
-        .find(|p| !p.exists())
+        .find(|p| !p.exists() || same(p))
         .expect("free name")
 }
 

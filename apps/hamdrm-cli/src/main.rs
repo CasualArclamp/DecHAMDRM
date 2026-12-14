@@ -3,6 +3,10 @@
 //! `dechamdrm tx FILE… --out signal.wav [--mode B --bw wide --qam 16 --prot 0 --rs 0]`
 //! writes a HamDRM transmission (48 kHz mono 16-bit WAV, carrier 0 at 350 Hz) that
 //! EasyPal, EasyDRF and QSSTV can receive.
+//!
+//! `dechamdrm pack PAGE.html` makes a `.rnei` file (a radiogram page, its
+//! pictures and the transmit settings); `dechamdrm tx FILE.rnei --out x.wav`
+//! sends it as a carousel (`docs/RXSTATS.md`).
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -13,6 +17,7 @@ use hamdrm_core::rx::{Receiver, ReceiverConfig, ReceiverEvent, Sideband};
 use hamdrm_core::tx::{Transmitter, TxConfig};
 use hamdrm_data::receive::{FileEvent, FileReceiver};
 use hamdrm_data::send::{OutFile, SendConfig, frames};
+use hamdrm_engine::rnei::{self, Bundle, StatsKeeper};
 use hamdrm_voice::{SAMPLES_PER_FRAME, VoiceCodec};
 use std::path::PathBuf;
 
@@ -37,6 +42,61 @@ enum Cmd {
     Voice(VoiceArgs),
     /// Neural voice weights: `models download` or `models path`.
     Models { what: String },
+    /// Make a `.rnei` file: a radiogram page, the pictures it names and the
+    /// transmit settings, in one file for the transmit side.
+    Pack(PackArgs),
+}
+
+#[derive(clap::Args)]
+struct PackArgs {
+    /// The page, then more files to send after it.
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    /// The .rnei file to write (default: the page's name with .rnei).
+    #[arg(long, short)]
+    out: Option<PathBuf>,
+    /// Do not add the pictures that the page names.
+    #[arg(long)]
+    no_scan: bool,
+    /// Callsign.
+    #[arg(long, default_value = "RNEI")]
+    call: String,
+    /// SuperHAMDRM mode 0 to 11, or "off" for HamDRM.
+    #[arg(long = "super", default_value = "3")]
+    super_mode: String,
+    /// Robustness mode A, B or E.
+    #[arg(long, default_value = "B")]
+    mode: String,
+    /// Bandwidth: 4k, wide (2.5 kHz) or narrow (2.3 kHz).
+    #[arg(long, default_value = "4k")]
+    bw: String,
+    /// SuperHAMDRM guard interval: standard, 1/4, 1/8, 1/16 or 1/32.
+    #[arg(long, default_value = "standard")]
+    guard: String,
+    /// SuperHAMDRM interleaver depth, groups.
+    #[arg(long, default_value_t = 2)]
+    depth: usize,
+    /// SuperHAMDRM repair blocks in each pass, percent.
+    #[arg(long, default_value_t = 20)]
+    extra: u32,
+    /// HamDRM: 4, 16 or 64-QAM.
+    #[arg(long, default_value_t = 4)]
+    qam: u32,
+    /// HamDRM: protection 0 or 1.
+    #[arg(long, default_value_t = 1)]
+    prot: u8,
+    /// HamDRM: short interleaver (the default is long).
+    #[arg(long)]
+    short: bool,
+    /// HamDRM: Reed-Solomon level 0 to 4.
+    #[arg(long, default_value_t = 4)]
+    rs: u8,
+    /// Passes of the carousel.
+    #[arg(long, default_value_t = 2)]
+    repeat: usize,
+    /// Write the callsign on the waterfall first.
+    #[arg(long)]
+    wfid: bool,
 }
 
 #[derive(clap::Args)]
@@ -72,6 +132,10 @@ struct RxArgs {
     /// Print every FAC and MSC frame.
     #[arg(long, short)]
     verbose: bool,
+    /// Receive with the whole engine of the window: SuperHAMDRM files too (one
+    /// recording, not I/Q).
+    #[arg(long)]
+    engine: bool,
 }
 
 #[derive(clap::Args)]
@@ -104,7 +168,8 @@ struct ModemArgs {
 
 #[derive(clap::Args)]
 struct TxArgs {
-    /// Files to send.
+    /// Files to send, or one .rnei file (its settings are used; the modem
+    /// options are then ignored).
     #[arg(required = true)]
     files: Vec<PathBuf>,
     /// Output WAV.
@@ -162,7 +227,135 @@ fn parse_config(a: &ModemArgs) -> Result<MscConfig> {
     })
 }
 
+/// A `.rnei` file into a WAV, through the engine (which has the SuperHAMDRM
+/// transmitter and the carousel).
+fn tx_bundle(path: &std::path::Path, a: &TxArgs) -> Result<()> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let b = Bundle::read(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    eprintln!("{}", b.summary());
+    let engine = hamdrm_engine::Engine::start(hamdrm_engine::Options {
+        input: hamdrm_engine::Input::None,
+        output: Some(String::new()),
+        ptt: hamdrm_engine::PttConfig::default(),
+        out_dir: std::env::temp_dir(),
+        rx: ReceiverConfig::default(),
+        auto_bsr: false,
+        mic: None,
+        speaker: None,
+        mic_gain: 1.0,
+        hybrid_fetch: false,
+    });
+    let base = hamdrm_engine::TxSettings {
+        dc_freq: a.modem.dc,
+        rms: a.modem.level,
+        ..Default::default()
+    };
+    let _ = std::fs::remove_file(&a.out);
+    engine.send(hamdrm_engine::Command::ToFile(a.out.clone()));
+    engine.send(hamdrm_engine::Command::SendBundle(Box::new(b), base));
+    // The engine renders the whole carousel in one step, then logs the result.
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let done = engine.with_view(|v| {
+            v.log
+                .iter()
+                .find(|l| {
+                    l.contains("written to") || l.contains(".rnei file:") || l.contains("too large")
+                })
+                .cloned()
+        });
+        if let Some(line) = done {
+            eprintln!("{line}");
+            if !line.contains("written to") {
+                bail!("nothing written");
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn pack(a: PackArgs) -> Result<()> {
+    let page = &a.files[0];
+    let (mut files, repaired) =
+        rnei::read_page_and_pictures(page, !a.no_scan).map_err(anyhow::Error::msg)?;
+    if repaired {
+        eprintln!(
+            "{}: saved from a browser; the copy in the .rnei file has its first value back",
+            page.display()
+        );
+    }
+    for p in &a.files[1..] {
+        let data = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !files.iter().any(|f| f.0 == name) {
+            files.push((name, data));
+        }
+    }
+    let mut b = Bundle::rnei(files);
+    b.call = a.call.clone();
+    b.sup = match a.super_mode.as_str() {
+        "off" => None,
+        v => Some(v.parse().context("--super is 0 to 11 or off")?),
+    };
+    b.ofdm = match a.mode.to_ascii_uppercase().as_str() {
+        "A" => Mode::A,
+        "B" => Mode::B,
+        "E" => Mode::E,
+        m => bail!("unknown mode {m} (A, B or E)"),
+    };
+    b.bandwidth = rnei::parse_bandwidth(&a.bw).context("--bw is 4k, wide or narrow")?;
+    b.guard = rnei::parse_guard(&a.guard).context("--guard is standard, 1/4, 1/8, 1/16 or 1/32")?;
+    b.depth = a.depth;
+    b.extra = a.extra;
+    b.qam = match a.qam {
+        4 => Qam::Qam4,
+        16 => Qam::Qam16,
+        64 => Qam::Qam64,
+        q => bail!("unknown QAM {q} (4, 16 or 64)"),
+    };
+    b.protection = a.prot;
+    b.interleave = if a.short {
+        Interleave::Short
+    } else {
+        Interleave::Long
+    };
+    b.rs = a.rs;
+    b.repeat = a.repeat.clamp(1, 16);
+    b.wfid = a.wfid;
+    b.check().map_err(anyhow::Error::msg)?;
+    let out = a.out.clone().unwrap_or_else(|| page.with_extension("rnei"));
+    std::fs::write(&out, b.write()).with_context(|| format!("writing {}", out.display()))?;
+    eprintln!("{}", b.summary());
+    let times = b.timeline();
+    for (i, (name, data)) in b.files.iter().enumerate() {
+        let stats = if hamdrm_data::rxstats::target(name).is_some() {
+            ""
+        } else {
+            " (no statistics: the name does not start with RNEI, RCAR or SWRG)"
+        };
+        let secs = times.as_ref().map_or(String::new(), |(per, _)| {
+            format!(", {:.1} s a pass", per[i])
+        });
+        eprintln!("  {name}: {} bytes{secs}{stats}", data.len());
+    }
+    match times {
+        Some((_, total)) => eprintln!("{:.1} s on the air → {}", total, out.display()),
+        None => eprintln!("→ {}", out.display()),
+    }
+    Ok(())
+}
+
 fn tx(a: TxArgs) -> Result<()> {
+    if let [one] = &a.files[..]
+        && std::fs::read(one)
+            .map(|b| Bundle::is_bundle(&b))
+            .unwrap_or(false)
+    {
+        return tx_bundle(one, &a);
+    }
     let msc = parse_config(&a.modem)?;
     let mut cfg = TxConfig::new(msc, &a.modem.call);
     cfg.dc_freq = a.modem.dc;
@@ -231,7 +424,67 @@ enum RxKind {
     Diversity(Box<DiversityReceiver>),
 }
 
+/// One recording through the engine of the window (HamDRM and SuperHAMDRM),
+/// as fast as it goes.
+fn rx_engine(a: &RxArgs) -> Result<()> {
+    if a.iq || a.input.len() != 1 {
+        bail!("--engine takes one recording, not I/Q");
+    }
+    let engine = hamdrm_engine::Engine::start(hamdrm_engine::Options {
+        input: hamdrm_engine::Input::File {
+            path: a.input[0].clone(),
+            speed: 0.0,
+        },
+        output: Some(String::new()),
+        ptt: hamdrm_engine::PttConfig::default(),
+        out_dir: a.out_dir.clone(),
+        rx: ReceiverConfig::default(),
+        auto_bsr: false,
+        mic: None,
+        speaker: None,
+        mic_gain: 1.0,
+        hybrid_fetch: false,
+    });
+    let mut shown = 0;
+    let show = |shown: &mut usize| {
+        engine.with_view(|v| {
+            for l in v.log.iter().skip(*shown) {
+                eprintln!("{l}");
+            }
+            *shown = v.log.len();
+        })
+    };
+    while !engine.with_view(|v| v.eof) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        show(&mut shown);
+    }
+    // The statistics are written once more after the end.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    show(&mut shown);
+    let report = engine.with_view(|v| v.report.clone());
+    if !report.is_empty() {
+        eprintln!("report of the files with a name:");
+        for r in report {
+            eprintln!(
+                "  {:<28} {:<12} {:>4} good {:>4} lost {:>3} made again, SNR {:>5.1} dB{}",
+                r.name,
+                if r.saved { "saved" } else { "not complete" },
+                r.good,
+                r.lost,
+                r.rebuilt,
+                r.snr_db,
+                r.margin_db
+                    .map_or(String::new(), |m| format!(", margin {m:+.1} dB"))
+            );
+        }
+    }
+    Ok(())
+}
+
 fn rx(a: RxArgs) -> Result<()> {
+    if a.engine {
+        return rx_engine(&a);
+    }
     let mut recordings = Vec::new();
     for path in &a.input {
         let (samples, ch) = read_recording(path)?;
@@ -269,6 +522,9 @@ fn rx(a: RxArgs) -> Result<()> {
     };
     let mut files = FileReceiver::new();
     std::fs::create_dir_all(&a.out_dir)?;
+    // Reception statistics for radiogram pages (RNEI, RCAR, SWRG): NAME.js.
+    let mut stats = StatsKeeper::new(&a.out_dir);
+    let mut heard = String::new();
     let mut saved = 0;
     let (mut packets_ok, mut msc_frames) = (0u64, 0u64);
     let mut service: Option<(Service, u8)> = None;
@@ -312,6 +568,9 @@ fn rx(a: RxArgs) -> Result<()> {
                 ReceiverEvent::Configured(c) => eprintln!("MSC: {c}"),
                 ReceiverEvent::Fac { fac, label } => {
                     service = Some((fac.service, fac.ext));
+                    if let Some(l) = label.as_ref().filter(|l| !l.is_empty()) {
+                        heard.clone_from(l);
+                    }
                     if a.verbose {
                         eprintln!(
                             "FAC frame {} {:?} label {:?}",
@@ -372,14 +631,22 @@ fn rx(a: RxArgs) -> Result<()> {
                     } else if a.verbose {
                         eprintln!("  packet {msc_frames}: CRC failed");
                     }
+                    let status = match &rx {
+                        RxKind::One(r) => r.status().clone(),
+                        RxKind::Diversity(d) => d.status(),
+                    };
+                    let t = block as f64 * 0.1;
                     for fe in file_events {
                         match fe {
                             FileEvent::Progress {
+                                tid,
                                 name,
                                 received,
                                 total,
-                                ..
                             } => {
+                                if let Some(n) = &name {
+                                    stats.mot(&files, tid, n, &heard, &status, t);
+                                }
                                 if a.verbose {
                                     eprintln!(
                                         "  {}: {received}/{}",
@@ -400,9 +667,15 @@ fn rx(a: RxArgs) -> Result<()> {
                                     None => eprintln!("hybrid pointer {name}: cannot be read"),
                                 }
                             }
-                            FileEvent::File { name, data, rs, .. } => {
+                            FileEvent::File {
+                                tid,
+                                name,
+                                data,
+                                rs,
+                            } => {
                                 let path = a.out_dir.join(&name);
                                 std::fs::write(&path, &data)?;
+                                stats.book.saved(&rnei::mot_key(tid), &name, data.len());
                                 saved += 1;
                                 eprintln!(
                                     "received {} ({} bytes{})",
@@ -421,6 +694,21 @@ fn rx(a: RxArgs) -> Result<()> {
                 }
                 _ => {}
             }
+        }
+        for e in stats.flush() {
+            eprintln!("statistics file {e}");
+        }
+    }
+    // The end of the recording ends every transfer.
+    stats.book.ended_all();
+    for e in stats.flush() {
+        eprintln!("statistics file {e}");
+    }
+    let report = stats.book.report();
+    if !report.is_empty() {
+        eprintln!("report of the files with a name:");
+        for line in report {
+            eprintln!("  {line}");
         }
     }
     if !voice_out.is_empty() {
@@ -588,5 +876,6 @@ fn main() -> Result<()> {
         Cmd::Rx(a) => rx(a),
         Cmd::Voice(a) => voice(a),
         Cmd::Models { what } => models(&what),
+        Cmd::Pack(a) => pack(a),
     }
 }
