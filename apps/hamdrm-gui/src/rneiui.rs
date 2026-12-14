@@ -299,11 +299,12 @@ pub fn timeline_bar(ui: &mut Ui, per: &[f64], passes: usize, height: f32) {
     );
 }
 
-/// The file name of the RNEI maker of DecHAMDRM, beside this program.
+/// The file name of the RNEI maker (its own repository, RNEI-Maker), beside this
+/// program.
 pub const MAKER_EXE: &str = if cfg!(windows) {
-    "dechamdrm-rnei-maker.exe"
+    "rnei-maker.exe"
 } else {
-    "dechamdrm-rnei-maker"
+    "rnei-maker"
 };
 
 /// Start the RNEI maker, with this `.rnei` file if there is one.

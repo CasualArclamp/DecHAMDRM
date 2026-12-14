@@ -40,6 +40,12 @@ with **EasyPal**, **EasyDRF** and **QSSTV**.
   times the speed, to 10 960 bit/s.
 - Files are compressed with LZMA2 or PPMd when that makes them smaller.
 
+**Radiogram pages (RNEI)**
+- Reception statistics beside each received RNEI, RCAR or SWRG file (EasyDRF `data00`
+  and more), a *Report* tab, and carousels of a page and its pictures from one
+  `.rnei` file. Details: [docs/RXSTATS.md](docs/RXSTATS.md). The `.rnei` files come
+  from [RNEI-Maker](https://github.com/CasualArclamp/RNEI-Maker) or `dechamdrm pack`.
+
 **Digital voice**
 - EasyDRF-compatible LPC-10.
 - A neural codec (Kyutai's Mimi, on the CPU) between DecHAMDRM stations: 4.4 to

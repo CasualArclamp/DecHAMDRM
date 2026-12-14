@@ -1199,6 +1199,23 @@ SuperHAMDRM and SuperTEST only: a HamDRM FAC cannot say it.
 - A picture that gets smaller is compressed too (a test JPEG of 6680 bytes went
   as 4684 bytes).
 
+### Radiogram pages: statistics, `.rnei` files and carousels (2026-12-14)
+
+A port of the RNEI work of DecDSSS. The detail is in `docs/RXSTATS.md`. Rory's
+decisions:
+
+- One `.rnei` format for both programs (`RNEI 2` with a `modem` line). Each program
+  refuses the file of the other modem with a message.
+- A new DecHAMDRM `.rnei` file starts with SuperHAMDRM mode 3 on the 4 kHz layout.
+- The carousel order is that of DecDSSS: pass 1 of all files, then pass 2.
+- The window: a *Report* tab in the middle and a *Carousel* transmit kind (picked
+  from five mockups).
+- The RNEI maker is a separate program for both modems, in its own repository
+  (RNEI-Maker), with optional AVIF and WebP pictures fitted to an air time.
+
+The SuperHAMDRM file receiver keeps up to 16 transfers in progress. Thus pass 2 of a
+file adds its blocks to those of pass 1, also when other files came between them.
+
 ## Open items
 
 - A recording of a real EasyPal (or QSSTV) transmission for RX interop.
