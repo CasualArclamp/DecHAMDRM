@@ -220,6 +220,20 @@ impl Session {
             .map(|(n, _)| self.snr_av() - n)
     }
 
+    /// One character a unit: g good, x lost, r made again by the code, and a
+    /// dot where it has not come.
+    fn map(&self) -> String {
+        (0..self.total())
+            .map(|i| match (self.kind, self.units.get(i)) {
+                (_, Some(Unit::Good)) => 'g',
+                (Kind::Segments, _) if self.saved && i < self.need => 'r',
+                (Kind::Blocks, Some(Unit::Lost)) if self.saved && i < self.saved_at => 'r',
+                (_, Some(Unit::Lost)) => 'x',
+                _ => '.',
+            })
+            .collect()
+    }
+
     /// The EasyDRF line. `ts`, `gs` and `ps` are segments or blocks.
     fn easydrf(&self, index: usize, out: &mut String) {
         let _ = write!(
@@ -241,17 +255,7 @@ impl Session {
             .rev()
             .find_map(|p| p.snr_db)
             .unwrap_or(0.0);
-        // One character a unit: g good, x lost, r made again by the code, and a
-        // dot where it has not come.
-        let map: String = (0..self.total())
-            .map(|i| match (self.kind, self.units.get(i)) {
-                (_, Some(Unit::Good)) => 'g',
-                (Kind::Segments, _) if self.saved && i < self.need => 'r',
-                (Kind::Blocks, Some(Unit::Lost)) if self.saved && i < self.saved_at => 'r',
-                (_, Some(Unit::Lost)) => 'x',
-                _ => '.',
-            })
-            .collect();
+        let map = self.map();
         let (needs, measured) = self.meta.needs_db.unwrap_or((0.0, false));
         let _ = write!(
             out,
@@ -372,6 +376,10 @@ pub struct ReportRow {
     pub snr_max_db: f64,
     /// Mean SNR above what the mode needs, dB.
     pub margin_db: Option<f64>,
+    /// One character a unit: `g` good, `x` lost, `r` made again, `.` not come.
+    pub map: String,
+    /// The share of the file that is there, 0 to 1 (1 when it is saved).
+    pub share: f64,
 }
 
 /// The statistics of every transfer a receiver has heard.
@@ -617,6 +625,14 @@ impl StatsBook {
                 snr_db: s.snr_av(),
                 snr_max_db: s.snr_max(),
                 margin_db: s.margin(),
+                map: s.map(),
+                share: if s.saved {
+                    1.0
+                } else if s.need > 0 {
+                    (s.good() as f64 / s.need as f64).min(0.99)
+                } else {
+                    0.0
+                },
             })
             .collect()
     }

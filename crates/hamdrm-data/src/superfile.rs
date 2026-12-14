@@ -387,6 +387,8 @@ pub struct FileReceiver {
     current: Option<Key>,
     /// Complete transfers, oldest first.
     done: std::collections::VecDeque<Key>,
+    /// The last complete transfer: its key, good and lost blocks.
+    finished: Option<(Key, usize, usize)>,
 }
 
 impl FileReceiver {
@@ -411,7 +413,11 @@ impl FileReceiver {
 
     /// (good blocks, lost blocks) since the current transfer started.
     pub fn blocks(&self) -> (usize, usize) {
-        self.current().map_or((0, 0), |t| (t.good, t.lost))
+        match (self.current(), self.finished) {
+            (Some(t), _) => (t.good, t.lost),
+            (None, Some((k, good, lost))) if Some(k) == self.current => (good, lost),
+            _ => (0, 0),
+        }
     }
 
     /// The name of the file of transfer `key`, if its first source symbol came
@@ -477,6 +483,7 @@ impl FileReceiver {
         }
         if let Some(mut object) = tr.dec.object() {
             object.truncate(object_len);
+            self.finished = Some((key, tr.good, tr.lost));
             self.live.remove(at);
             event = Some(match SuperFile::from_object(&object) {
                 Some(f) => {
@@ -710,6 +717,9 @@ mod tests {
             }
         }
         assert_eq!(done, Some(f));
+        // The counts of the complete file stay for the log.
+        let (good, lost) = rx.blocks();
+        assert!(good > 0 && lost > 0, "{good} good, {lost} lost");
     }
 
     #[test]
